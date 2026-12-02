@@ -305,6 +305,11 @@ public sealed class MainForm : Form
             ? $"采集分辨率 {_source.SourceWidth}×{_source.SourceHeight}   ·   {_source.LevelText}"
             : $"{_pump.MeasuredFps:F1} fps   ·   每帧 {_pump.LastFrameBytes / 1024} KB   ·   {_source.LevelText}";
 
+        // 掉到 GDI 一定要让人看见原因：多半是投屏/录屏软件把 DXGI 的四路占满了
+        var note = _source.CaptureNote;
+        if (note is not null && clients > 0)
+            _lblPerf.Text += "   ·   DXGI 不可用，已退回慢速抓屏";
+
         var voiceState = _voice.IsActive ? " · 正在听" : "";
         _lblVoice.Text = $"语音识别：{_voice.EngineName}{voiceState}";
 

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.MotionEvent
@@ -49,6 +50,88 @@ class ScreenView @JvmOverloads constructor(
 
     private val touchSlop = (8 * resources.displayMetrics.density).toInt()
 
+    // ---- 本地光标 ----
+    //
+    // 抓屏是不带鼠标指针的（屏幕 DC 里没有硬件光标，DXGI 桌面帧里也没有），
+    // 所以远端指针位置本来是"看不见"的：点完要等下一帧看到悬停效果才知道自己点在哪。
+    // 这里在手指位置自己画一个箭头，按下即出现、跟手移动，等于白送一个即时反馈，
+    // 不需要任何网络往返。
+    private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val cursorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xB4000000.toInt()
+        strokeWidth = 1.4f * resources.displayMetrics.density
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val cursorPath = Path()
+    private var cursorX = Float.NaN
+    private var cursorY = Float.NaN
+    private var cursorAlpha = 0f
+    private var cursorShown = false
+
+    private val fadeCursor = object : Runnable {
+        override fun run() {
+            cursorAlpha -= 0.12f
+            if (cursorAlpha <= 0f) {
+                cursorAlpha = 0f
+                cursorShown = false
+                invalidateCursor()
+                return
+            }
+            invalidateCursor()
+            postDelayed(this, 28)
+        }
+    }
+
+    private fun showCursor(x: Float, y: Float) {
+        removeCallbacks(fadeCursor)
+        cursorAlpha = 1f
+        cursorShown = true
+        moveCursor(x, y)
+    }
+
+    private fun moveCursor(x: Float, y: Float) {
+        if (cursorShown && x == cursorX && y == cursorY) return
+        invalidateCursor()
+        cursorX = x
+        cursorY = y
+        invalidateCursor()
+    }
+
+    private fun hideCursorSoon() {
+        removeCallbacks(fadeCursor)
+        postDelayed(fadeCursor, 800)
+    }
+
+    /** 只重绘光标那一小块，别为了挪一个小箭头把整幅画面重画一遍。 */
+    private fun invalidateCursor() {
+        val d = resources.displayMetrics.density
+        val pad = 2f * d
+        val size = 22f * d
+        if (!cursorX.isNaN() && !cursorY.isNaN()) {
+            invalidate(
+                (cursorX - pad).toInt(), (cursorY - pad).toInt(),
+                (cursorX + size).toInt(), (cursorY + size).toInt()
+            )
+        }
+    }
+
+    private fun buildCursor(x: Float, y: Float) {
+        val d = resources.displayMetrics.density
+        cursorPath.reset()
+        cursorPath.moveTo(x, y)
+        cursorPath.lineTo(x, y + 17.5f * d)
+        cursorPath.lineTo(x + 4.3f * d, y + 13.2f * d)
+        cursorPath.lineTo(x + 6.9f * d, y + 19.0f * d)
+        cursorPath.lineTo(x + 9.2f * d, y + 17.9f * d)
+        cursorPath.lineTo(x + 6.7f * d, y + 12.3f * d)
+        cursorPath.lineTo(x + 11.7f * d, y + 11.6f * d)
+        cursorPath.close()
+    }
+
     private val longPressRunnable = Runnable {
         if (!moved && !multiTouch) {
             val point = mapPoint(downX, downY) ?: return@Runnable
@@ -75,10 +158,23 @@ class ScreenView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
-        val bitmap = frame ?: return
-        if (bitmap.isRecycled) return
-        computeDst(bitmap.width, bitmap.height)
-        canvas.drawBitmap(bitmap, null, dst, paint)
+        val bitmap = frame
+        if (bitmap != null && !bitmap.isRecycled) {
+            computeDst(bitmap.width, bitmap.height)
+            canvas.drawBitmap(bitmap, null, dst, paint)
+        }
+        drawCursor(canvas)
+    }
+
+    private fun drawCursor(canvas: Canvas) {
+        if (!cursorShown || cursorX.isNaN() || cursorY.isNaN()) return
+        buildCursor(cursorX, cursorY)
+        val a = (cursorAlpha * 255).toInt().coerceIn(0, 255)
+
+        cursorPaint.alpha = a
+        cursorStroke.alpha = (a * 0.75f).toInt()
+        canvas.drawPath(cursorPath, cursorPaint)
+        canvas.drawPath(cursorPath, cursorStroke)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -118,6 +214,7 @@ class ScreenView @JvmOverloads constructor(
                 moved = false
                 multiTouch = false
                 wheelAccum = 0f
+                showCursor(event.x, event.y)
 
                 // 按下就先把光标移过去。等到抬起才移动的话，第一次点击会落在
                 // 上一次手指的位置，表现为"点了没点中"。
@@ -156,6 +253,7 @@ class ScreenView @JvmOverloads constructor(
                         moved = true
                         removeCallbacks(longPressRunnable)
                     }
+                    moveCursor(event.x, event.y)
                     mapPoint(event.x, event.y)?.let {
                         inputListener?.onMouse(it[0], it[1], 0, 0)
                     }
@@ -165,6 +263,8 @@ class ScreenView @JvmOverloads constructor(
 
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPressRunnable)
+                moveCursor(event.x, event.y)
+                hideCursorSoon()
                 if (!moved && !multiTouch) {
                     mapPoint(event.x, event.y)?.let {
                         val button = if (pendingRightClick) 1 else 0
@@ -179,6 +279,7 @@ class ScreenView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
                 pendingRightClick = false
+                hideCursorSoon()
                 return true
             }
         }
@@ -187,6 +288,7 @@ class ScreenView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
+        removeCallbacks(fadeCursor)
         frame?.let { if (!it.isRecycled) it.recycle() }
         frame = null
         super.onDetachedFromWindow()

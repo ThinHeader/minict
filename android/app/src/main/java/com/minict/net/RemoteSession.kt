@@ -79,6 +79,28 @@ class RemoteSession(
     private val pool = ArrayDeque<Bitmap>()
     private val poolLock = Any()
 
+    /**
+     * 待上屏的帧。
+     *
+     * 只保留最新一帧，绝不排队。主线程一旦被布局/按键聊天之类的活绊住，
+     * 排队就会越排越长——表现是手指动了画面还在补半秒前的帧，越用越滞后。
+     * 远控要的是"最新的那一刻"，中间丢掉的那些帧没有价值。
+     */
+    private val frameLock = Any()
+    private var pendingFrame: Bitmap? = null
+    private var frameScheduled = false
+
+    private val pushPendingFrame = Runnable {
+        val bmp: Bitmap? = synchronized(frameLock) {
+            frameScheduled = false
+            val b = pendingFrame
+            pendingFrame = null
+            b
+        }
+        if (bmp == null) return@Runnable
+        if (running) listener.onFrame(bmp) else offerFrame(bmp)
+    }
+
     @Volatile
     private var running = false
 
@@ -141,7 +163,7 @@ class RemoteSession(
                     // 解码后的位图从池子里取，画完由 ScreenView 交还，
                     // 稳态下不再产生 8MB/帧 的分配。
                     val bitmap = decode(frame.payload) ?: continue
-                    main.post { listener.onFrame(bitmap) }
+                    submitFrame(bitmap)
                 }
                 MsgType.STATS -> {
                     try {
@@ -226,6 +248,23 @@ class RemoteSession(
             }
         }
         bitmap.recycle()
+    }
+
+    /**
+     * 交给主线程显示。上一帧还没画上去就被替换掉是正常的，也是想要的：
+     * 只保证主线程最终拿到"最新"那一帧。被替换的位图直接还池。
+     */
+    private fun submitFrame(bitmap: Bitmap) {
+        val dropped: Bitmap?
+        val needPost: Boolean
+        synchronized(frameLock) {
+            dropped = pendingFrame
+            pendingFrame = bitmap
+            needPost = !frameScheduled
+            if (needPost) frameScheduled = true
+        }
+        if (dropped != null && dropped !== bitmap) offerFrame(dropped)
+        if (needPost) main.post(pushPendingFrame)
     }
 
     // ---- 出站 ----
@@ -334,6 +373,12 @@ class RemoteSession(
         try { socket?.close() } catch (_: Exception) { }
         socket = null
         output = null
+
+        // 还没上屏的那一帧也要收回来，不然它会跟着连接一起泄漏
+        synchronized(frameLock) {
+            pendingFrame?.let { offerFrame(it) }
+            pendingFrame = null
+        }
 
         synchronized(poolLock) {
             pool.forEach { if (!it.isRecycled) it.recycle() }

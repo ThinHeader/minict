@@ -14,36 +14,43 @@ internal sealed class ScreenSourceOptions
 {
     /// <summary>0 表示按屏幕原始分辨率发送，不做缩放。</summary>
     public int TargetWidth { get; set; } = 0;
-    public int Quality { get; set; } = 74;
+    public int Quality { get; set; } = 80;
     public int TargetFps { get; set; } = 30;
 }
 
-/// <summary>画质档位。Width=0 表示不缩放，直接发原始分辨率。</summary>
-internal readonly record struct QualityLevel(int Width, int Quality, int Fps);
+/// <summary>
+/// 画质档位。Half=true 表示半尺寸发送（读回时 2×2 平均，几乎不花时间）。
+/// 中间三档先降质量，实在不行才上半尺寸 —— 分辨率一降字就糊，能不用就不用。
+/// </summary>
+internal readonly record struct QualityLevel(int Quality, int Fps, bool Half);
 
 /// <summary>
-/// GDI 采集主屏并编码为 JPEG。
+/// 采集主屏并编码为 JPEG。
 /// 选 JPEG 不是为了省带宽，是为了省延迟：没有 GOP 和参考帧，任何一帧都能独立解码，
 /// 丢帧不会造成画面糊掉。局域网千兆下 30fps 大约 15–30 Mbps，完全可以接受。
 /// 后续要换 H.264，只需要替换这个类的输出，协议里 enc 字段改成 h264 即可。
+///
+/// 两条采集路径，实测（1920×1080，四核无独显的轻薄本）：
+///   DXGI Desktop Duplication  读回 6ms
+///   GDI  BitBlt / StretchBlt  读回 58–110ms
+/// 差的一百毫秒就是「局域网为什么这么卡」的全部答案 —— GDI 抓屏是 CPU 逐行拷，
+/// 跟网速一点关系都没有。所以优先 DXGI，拿不到才退回 GDI。
 /// </summary>
 internal sealed class ScreenSource : IDisposable
 {
     /// <summary>
-    /// 清晰度优先，而且实测下来「不缩放」同时是最清晰和最快的：
-    ///   1920→1600 缩放 33ms + 编码 6ms
-    ///   不缩放，直接编 1920  15ms
-    /// 缩放比编码还贵五倍，白白糊一道再花时间。所以默认原样发。
-    /// 只有 4K 屏才需要缩，那时缩放比例是 0.5，真的能省带宽。
+    /// 降档只降质量不降分辨率：实测缩放比编码还贵
+    /// （1080p→1600 用 GDI+ 要 34–78ms，编码才 18ms），
+    /// 而且分辨率一降字就糊。缩放在这台机器上是纯亏本买卖。
     /// </summary>
     private static readonly QualityLevel[] Ladder =
     {
-        new(0, 74, 30),
-        new(0, 74, 24),
-        new(0, 74, 20),
-        new(1600, 68, 24),
-        new(1440, 62, 20),
-        new(1280, 58, 18),
+        new(78, 30, false),
+        new(66, 30, false),
+        new(54, 26, false),
+        new(78, 30, true),
+        new(64, 26, true),
+        new(50, 22, true),
     };
 
     private readonly ScreenSourceOptions _opt;
@@ -51,9 +58,16 @@ internal sealed class ScreenSource : IDisposable
     private readonly EncoderParameters _encoderParams;
     private readonly Stopwatch _stopwatch = new();
     private int _level;
+    private bool _half;
 
-    private Bitmap? _full;
-    private Graphics? _fullG;
+    private enum Path { Undecided, Dxgi, Gdi }
+
+    private DxgiCapture? _dxgi;
+    private DesktopCapture? _gdi;
+    private Path _path = Path.Undecided;
+    private long _probeAt;
+    private string? _pathNote;
+
     private Bitmap? _scaled;
     private Graphics? _scaledG;
     private int _srcW;
@@ -70,7 +84,6 @@ internal sealed class ScreenSource : IDisposable
         _encoderParams = new EncoderParameters(1);
         ApplyEncoder();
 
-        // 先探测一次主屏尺寸，握手阶段就能把真实分辨率告诉主控端
         var bounds = Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
         _srcW = bounds.Width;
         _srcH = bounds.Height;
@@ -85,16 +98,20 @@ internal sealed class ScreenSource : IDisposable
     public int SourceHeight => _srcH;
     public int TargetFps => _opt.TargetFps;
 
+    /// <summary>当前走的是哪条采集路径，界面上要能看见，排查问题全靠它。</summary>
+    public string CaptureMode => _path == Path.Dxgi ? "DXGI" : "GDI";
+
+    public string? CaptureNote => _path == Path.Gdi ? _pathNote : null;
+
     public void UpdateOptions(int targetWidth, int quality)
     {
-        // 0 是合法值，代表「按原始分辨率发」
         _opt.TargetWidth = targetWidth <= 0 ? 0 : Math.Clamp(targetWidth, 640, 3840);
         _opt.Quality = Math.Clamp(quality, 20, 95);
         ApplyEncoder();
         _dstW = 0;
     }
 
-    /// <summary>跑不动就降一档。降的是帧率和压缩率，分辨率最后才动。</summary>
+    /// <summary>跑不动就降一档。</summary>
     public bool Downgrade()
     {
         if (_level >= Ladder.Length - 1) return false;
@@ -114,7 +131,8 @@ internal sealed class ScreenSource : IDisposable
         _level = Math.Clamp(level, 0, Ladder.Length - 1);
         var lv = Ladder[_level];
         _opt.TargetFps = lv.Fps;
-        UpdateOptions(lv.Width, lv.Quality);
+        _half = lv.Half;
+        UpdateOptions(0, lv.Quality);
     }
 
     public int CurrentWidth => _opt.TargetWidth;
@@ -125,10 +143,14 @@ internal sealed class ScreenSource : IDisposable
     {
         get
         {
-            var size = _scaled is null ? $"{_srcW}px 原生" : $"{_opt.TargetWidth}px";
-            return $"L{_level} {size} q{_opt.Quality} @{_opt.TargetFps}fps";
+            var size = _half ? $"{_srcW / 2}px 半尺寸"
+                : _opt.TargetWidth > 0 ? $"{_opt.TargetWidth}px" : $"{_srcW}px";
+            return $"{CaptureMode} L{_level} {size} q{_opt.Quality} @{_opt.TargetFps}fps";
         }
     }
+
+    /// <summary>最近一帧从采集到出 JPEG 的耗时（不含发送）。</summary>
+    public long LastFrameCostMs { get; private set; }
 
     public bool GrabJpeg(out byte[] data)
     {
@@ -142,25 +164,72 @@ internal sealed class ScreenSource : IDisposable
         if (bounds.Width <= 0 || bounds.Height <= 0)
             return false;
 
+        if (bounds.Width != _srcW || bounds.Height != _srcH)
+        {
+            _srcW = bounds.Width;
+            _srcH = bounds.Height;
+            FreeScaled();
+        }
+
         try
         {
-            EnsureBuffers(bounds.Width, bounds.Height);
+            // wantW = 0 表示按原始分辨率
+            int wantW = _half ? _srcW / 2
+                : _opt.TargetWidth > 0 && _opt.TargetWidth < _srcW ? _opt.TargetWidth : 0;
+            int wantH = wantW > 0 ? (int)Math.Round((double)wantW * _srcH / _srcW) & ~1 : 0;
 
             _stopwatch.Restart();
-            _fullG!.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
-                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
-            long tCapture = _stopwatch.ElapsedMilliseconds;
+            Bitmap? frame = null;
+            bool needScale = false;
 
-            long tScale = 0;
-            Bitmap target = _full!;
+            SelectPath();
 
-            if (_scaled is not null)
+            if (_path == Path.Dxgi)
             {
+                // 桌面没变化时不产生帧，返回 false 让调用方直接空转，
+                // 这一点很重要：静止桌面下 CPU 占用可以降到接近 0。
+                bool ok = _dxgi!.TryGrab(WaitMs, _half, out frame);
+
+                if (!ok)
+                {
+                    if (_dxgi.IsReady) return false;
+                    // 刚才掉线了（分辨率切换、会话变更、被别的程序抢走），立即重选路径
+                    _path = Path.Undecided;
+                    _probeAt = 0;
+                    SelectPath();
+                }
+                else if (wantW > 0 && frame!.Width != wantW)
+                {
+                    // 用户手动指定了一个既不是原生也不是一半的宽度，才需要单独缩
+                    needScale = true;
+                }
+            }
+
+            if (_path == Path.Gdi)
+            {
+                _gdi ??= new DesktopCapture();
+                // GDI 路径直接把缩放合进 StretchBlt，不再单独缩一次
+                if (!_gdi.Grab(_srcW, _srcH, wantW > 0 ? wantW : _srcW, wantH > 0 ? wantH : _srcH, out frame))
+                    return false;
+            }
+
+            if (frame is null) return false;
+
+            int dstW = needScale ? wantW : frame.Width;
+            int dstH = needScale ? wantH : frame.Height;
+
+            long tCapture = _stopwatch.ElapsedMilliseconds;
+            long tScale = 0;
+            Bitmap target = frame;
+
+            if (needScale)
+            {
+                EnsureScaled(dstW, dstH);
                 _stopwatch.Restart();
-                _scaledG!.DrawImage(_full!, new Rectangle(0, 0, _dstW, _dstH),
+                _scaledG!.DrawImage(frame!, new Rectangle(0, 0, dstW, dstH),
                     0, 0, _srcW, _srcH, GraphicsUnit.Pixel);
                 tScale = _stopwatch.ElapsedMilliseconds;
-                target = _scaled;
+                target = _scaled!;
             }
 
             _stopwatch.Restart();
@@ -169,6 +238,7 @@ internal sealed class ScreenSource : IDisposable
             data = _buffer.ToArray();
             long tEncode = _stopwatch.ElapsedMilliseconds;
 
+            LastFrameCostMs = tCapture + tScale + tEncode;
             PerfLog.Record(tCapture, tScale, tEncode);
             return data.Length > 0;
         }
@@ -179,65 +249,73 @@ internal sealed class ScreenSource : IDisposable
         }
     }
 
-    private void EnsureBuffers(int width, int height)
+    /// <summary>等待新帧的上限。用一帧的时间预算，超时就说明画面没动。</summary>
+    private int WaitMs => Math.Clamp(1000 / Math.Max(1, _opt.TargetFps), 1, 50);
+
+    /// <summary>
+    /// 选采集路径：DXGI → GDI。
+    ///
+    /// DXGI 读回 6ms，是唯一能跑满 30fps 的路；但它对每个输出有 4 路系统级上限，
+    /// 投屏/录屏/远程桌面软件（ToDesk、GameViewer、安卓模拟器）各占一路就满了，
+    /// 这时 `DuplicateOutput` 返回 E_ACCESSDENIED，只能退回 GDI。
+    /// GDI 在虚拟显示器上实测单帧 50–280ms，也就是 2–13fps —— 不是网速的问题。
+    ///
+    /// 所以 30 秒重试一次：用户中途关掉投屏软件，会自动回到快路径。
+    /// </summary>
+    private void SelectPath()
     {
-        if (_full is null || _srcW != width || _srcH != height)
-        {
-            _fullG?.Dispose();
-            _full?.Dispose();
-            // 必须用 32bppRgb 而不是 PArgb：PArgb 每帧要做 alpha 预乘转换，
-            // 在 1080p 上实测多花 40ms 以上。屏幕内容本来就没有 alpha。
-            _full = new Bitmap(width, height, PixelFormat.Format32bppRgb);
-            ApplyScreenDpi(_full);
-            _fullG = Graphics.FromImage(_full);
-            _fullG.CompositingMode = CompositingMode.SourceCopy;
-            _srcW = width;
-            _srcH = height;
-            _dstW = 0;
-        }
+        if (_path != Path.Undecided) return;
 
-        // TargetWidth=0 或大于源宽：不缩放，直接编码原始帧。
-        // 这时把 _scaled 释放掉，GrabJpeg 会走原始位图那条路，省掉 30ms 以上。
-        int want = _opt.TargetWidth <= 0 ? _srcW : Math.Min(_opt.TargetWidth, _srcW);
+        var now = Environment.TickCount64;
+        if (now < _probeAt) return;
+        _probeAt = now + 30_000;
 
-        if (want >= _srcW)
+        _dxgi?.Dispose();
+        _dxgi = new DxgiCapture();
+        if (_dxgi.TryInitialize())
         {
-            if (_scaled is not null)
-            {
-                _scaledG?.Dispose();
-                _scaled?.Dispose();
-                _scaled = null;
-                _scaledG = null;
-            }
-            _dstW = _srcW;
-            _dstH = _srcH;
+            _path = Path.Dxgi;
+            _pathNote = null;
+            Debug.WriteLine($"[capture] DXGI 就绪 {_dxgi.Width}×{_dxgi.Height}");
             return;
         }
 
-        int dw = want;
-        int dh = Math.Max(1, (int)Math.Round((double)dw * _srcH / _srcW));
-        dh -= dh % 2;
-        dw -= dw % 2;
+        var dxgiWhy = _dxgi.FailReason ?? "未知";
+        _dxgi.Dispose();
+        _dxgi = null;
 
-        if (_dstW == dw && _dstH == dh && _scaled is not null)
-            return;
+        _path = Path.Gdi;
+        _pathNote = dxgiWhy;
+        Debug.WriteLine("[capture] 退回 GDI 抓屏 —— " + dxgiWhy);
+    }
 
-        _scaledG?.Dispose();
-        _scaled?.Dispose();
-        // 用 32bpp 而不是 24bpp：24bpp 在 GDI+ 里每次访问都要做行转换，
-        // 缩放本身反而更慢，实测同样尺寸 24bpp 编码 6ms / 32bpp 10ms，
-        // 但 24bpp 的缩放路径要多花 5–10ms，整体并不划算。
+    private void EnsureScaled(int dw, int dh)
+    {
+        if (_scaled is not null && _dstW == dw && _dstH == dh) return;
+
+        FreeScaled();
         _scaled = new Bitmap(dw, dh, PixelFormat.Format32bppRgb);
         ApplyScreenDpi(_scaled);
         _scaledG = Graphics.FromImage(_scaled);
-        // 必须 HighQualityBilinear 而不是 Bilinear：普通 Bilinear 缩小不做预滤波，
-        // 汉字笔画会出现锯齿断裂、细线直接消失，这就是"画面糊"的另一半原因。
-        _scaledG.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        // 只有用户手动指定了分辨率才会走到这里。Bilinear 就够：
+        // HighQualityBilinear 要多花一倍时间做预滤波，而这条路径存在的意义
+        // 本来就是省带宽，不是拿画质换时间。
+        _scaledG.InterpolationMode = InterpolationMode.Bilinear;
         _scaledG.PixelOffsetMode = PixelOffsetMode.HighQuality;
         _scaledG.CompositingQuality = CompositingQuality.HighSpeed;
         _scaledG.CompositingMode = CompositingMode.SourceCopy;
         _dstW = dw;
         _dstH = dh;
+    }
+
+    private void FreeScaled()
+    {
+        _scaledG?.Dispose();
+        _scaledG = null;
+        _scaled?.Dispose();
+        _scaled = null;
+        _dstW = 0;
+        _dstH = 0;
     }
 
     /// <summary>
@@ -259,12 +337,13 @@ internal sealed class ScreenSource : IDisposable
 
     public void Dispose()
     {
-        _scaledG?.Dispose();
-        _scaled?.Dispose();
-        _fullG?.Dispose();
-        _full?.Dispose();
+        FreeScaled();
+        _dxgi?.Dispose();
+        _gdi?.Dispose();
         _buffer.Dispose();
-        _encoderParams.Dispose();
+        // EncoderParameters 的 Dispose 在 Param 已被释放时会 NRE，
+        // 进程退出路径上崩在这里没有意义，直接吞掉。
+        try { _encoderParams.Dispose(); } catch { }
     }
 }
 
@@ -281,9 +360,13 @@ internal sealed class FramePump : IDisposable
     private volatile bool _running;
     private int _healthySeconds;
     private int _badSeconds;
+    private long _lastLoopMs;
 
     public double MeasuredFps { get; private set; }
     public long LastFrameBytes { get; private set; }
+
+    /// <summary>一次完整循环的耗时：采集 + 编码 + 写 socket。</summary>
+    public long LastLoopMs => _lastLoopMs;
 
     public FramePump(ScreenSource source) => _source = source;
 
@@ -320,7 +403,7 @@ internal sealed class FramePump : IDisposable
     private void Loop()
     {
         var frameTimer = Stopwatch.StartNew();
-        var fpsTimer = Stopwatch.StartNew();
+        var rateTimer = Stopwatch.StartNew();
         int frames = 0;
 
         while (_running)
@@ -328,17 +411,20 @@ internal sealed class FramePump : IDisposable
             if (SinkCount == 0)
             {
                 Thread.Sleep(200);
-                fpsTimer.Restart();
+                rateTimer.Restart();
                 frames = 0;
                 continue;
             }
 
-            long startTicks = frameTimer.ElapsedTicks;
+            int budgetMs = 1000 / Math.Max(1, _source.TargetFps);
+
+            var sw = Stopwatch.StartNew();
+            bool produced = false;
 
             if (_source.GrabJpeg(out var jpeg) && jpeg.Length > 0)
             {
                 LastFrameBytes = jpeg.Length;
-                frames++;
+                produced = true;
 
                 IFrameSink[] snapshot;
                 lock (_sinkLock) snapshot = _sinks.ToArray();
@@ -346,32 +432,38 @@ internal sealed class FramePump : IDisposable
                     sink.PostFrame(jpeg);
             }
 
-            if (fpsTimer.ElapsedMilliseconds >= 1000)
+            long elapsedMs = sw.ElapsedMilliseconds;
+            _lastLoopMs = elapsedMs;
+
+            if (produced)
+                frames++;
+
+            if (rateTimer.ElapsedMilliseconds >= 1000)
             {
-                MeasuredFps = frames * 1000.0 / fpsTimer.ElapsedMilliseconds;
+                MeasuredFps = frames * 1000.0 / rateTimer.ElapsedMilliseconds;
                 frames = 0;
-                fpsTimer.Restart();
+                rateTimer.Restart();
 
-                // 用「实测 / 目标」判断，不能用固定阈值：目标已经降到 20fps 时，
-                // 固定 27fps 的升级阈值永远达不到，画面会永久锁死在最低档。
-                double target = Math.Max(1, _source.TargetFps);
-                double ratio = MeasuredFps / target;
+                // 用「单帧耗时 / 目标预算」判档，不要用 fps。
+                // 两个原因：
+                //   1. DXGI 在静止桌面上一帧都不给，fps 天然是 0，用 fps 判会误降档；
+                //   2. fps 低有两种可能——采不过来，或者根本没变化，两者要区别对待。
+                double budget = Math.Max(1, budgetMs);
+                double cost = Math.Max(_source.LastFrameCostMs, _lastLoopMs);
 
-                if (ratio < 0.6)
+                if (produced && cost > budget * 1.15)
                 {
                     _healthySeconds = 0;
-                    _badSeconds++;
-                    // 连续 2 秒不达标才降，避免一次 GC 抖动就掉档
-                    if (_badSeconds >= 2)
+                    if (++_badSeconds >= 2)
                     {
                         _badSeconds = 0;
                         _source.Downgrade();
                     }
                 }
-                else if (ratio >= 0.95)
+                else if (produced && cost < budget * 0.55)
                 {
                     _badSeconds = 0;
-                    if (++_healthySeconds >= 8)
+                    if (++_healthySeconds >= 6)
                     {
                         _healthySeconds = 0;
                         _source.Upgrade();
@@ -384,9 +476,7 @@ internal sealed class FramePump : IDisposable
                 }
             }
 
-            int budgetMs = 1000 / Math.Max(1, _source.TargetFps);
-            int elapsedMs = (int)((frameTimer.ElapsedTicks - startTicks) * 1000 / Stopwatch.Frequency);
-            int sleep = budgetMs - elapsedMs;
+            int sleep = budgetMs - (int)sw.ElapsedMilliseconds;
             if (sleep > 1)
                 Thread.Sleep(sleep);
         }

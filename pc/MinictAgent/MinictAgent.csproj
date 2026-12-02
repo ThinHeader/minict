@@ -28,6 +28,9 @@
     <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.3" />
     <!-- 麦克风采集 -->
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- 抓屏：DXGI Desktop Duplication。GDI 抓屏在这类无独显的机器上要 100ms，
+         只有显卡读回才能把帧率从 9fps 拉到 30fps 以上。 -->
+    <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
   </ItemGroup>
 
   <ItemGroup>
