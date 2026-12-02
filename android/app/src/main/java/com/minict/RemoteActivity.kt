@@ -10,6 +10,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
@@ -37,6 +39,7 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private lateinit var screenView: ScreenView
+    private lateinit var videoSurface: SurfaceView
     private lateinit var pad: RemotePad
     private lateinit var pill: TextView
     private lateinit var switchPanel: LinearLayout
@@ -114,6 +117,22 @@ class RemoteActivity : AppCompatActivity() {
 
         // 旧帧还给解码池，避免每帧重新分配 8MB
         screenView.frameRecycler = { bitmap -> session?.offerFrame(bitmap) }
+
+        videoSurface = findViewById(R.id.videoSurface)
+        videoSurface.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                session?.setVideoSurface(holder.surface)
+            }
+
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {
+                // 尺寸变化要重新绑一次，解码器认的是 Surface 而不是回调里的宽高
+                session?.setVideoSurface(h.surface)
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                session?.setVideoSurface(null)
+            }
+        })
 
         setupPad()
 
@@ -373,14 +392,33 @@ class RemoteActivity : AppCompatActivity() {
 
         pad.setDeviceName(device.name)
         pad.setStats("连接中…")
+        screenView.clearVideo()
         switchPanel.visibility = View.GONE
 
         val newSession = RemoteSession(device, object : RemoteSession.Listener {
             override fun onConnected(info: RemoteSession.SessionInfo) {
                 if (myToken != token) return
+
+                val isH264 = info.encoder == "h264"
+                screenView.externalVideo = isH264
+                screenView.setVideoSize(info.width, info.height)
+
+                // Surface 通常比握手先建好（Activity 一起来就有），这里补一次绑定。
+                // 万一还没有，surfaceCreated 时也会绑。
+                val surf = videoSurface.holder.surface
+                if (isH264 && surf != null && surf.isValid) {
+                    session?.setVideoSurface(surf)
+                }
+
                 pad.setStats("${info.width}×${info.height} · ${info.encoder}")
                 main.removeCallbacks(heartbeat)
                 main.post(heartbeat)
+            }
+
+            override fun onVideoStarted() {
+                if (myToken != token) return
+                // H.264 路径没有 onFrame，连上但解不出画面时重试计数不该被清零
+                retry = 0
             }
 
             override fun onFrame(bitmap: Bitmap) {

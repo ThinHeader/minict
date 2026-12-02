@@ -9,6 +9,16 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
+    <!--
+      H.264 直通：MediaCodec 直接把画面渲染到这块 Surface 上，不经过 Bitmap。
+      ScreenView 叠在它上面，负责光标绘制和触摸映射（背景透明）。
+      用 SurfaceView 而不是 TextureView 是为了绕开一次额外的 GPU 合成。
+    -->
+    <SurfaceView
+        android:id="@+id/videoSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
     <com.minict.view.ScreenView
         android:id="@+id/screenView"
         android:layout_width="match_parent"

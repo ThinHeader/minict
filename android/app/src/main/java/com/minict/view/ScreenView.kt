@@ -40,6 +40,33 @@ class ScreenView @JvmOverloads constructor(
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val dst = RectF()
 
+    /**
+     * H.264 直通模式：画面由底下的 SurfaceView 渲染，这一层退化成透明覆盖层，
+     * 只负责画光标和接触摸。此时 frame 恒为 null，尺寸从握手信息来。
+     */
+    var externalVideo = false
+    private var videoW = 0
+    private var videoH = 0
+
+    /** 握手给的画面尺寸。H.264 没有 Bitmap，触摸映射全靠它。 */
+    fun setVideoSize(w: Int, h: Int) {
+        videoW = w
+        videoH = h
+        if (frame == null && w > 0 && h > 0) {
+            computeDst(w, h)
+            invalidate()
+        }
+    }
+
+    /** 清掉上一条连接留下的画面，避免换机时还显示旧桌面。 */
+    fun clearVideo() {
+        frame = null
+        videoW = 0
+        videoH = 0
+        dst.setEmpty()
+        invalidate()
+    }
+
     private var downX = 0f
     private var downY = 0f
     private var lastScrollY = 0f
@@ -162,11 +189,15 @@ class ScreenView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(Color.BLACK)
         val bitmap = frame
         if (bitmap != null && !bitmap.isRecycled) {
+            canvas.drawColor(Color.BLACK)
             computeDst(bitmap.width, bitmap.height)
             canvas.drawBitmap(bitmap, null, dst, paint)
+        } else if (!externalVideo) {
+            // H.264 直通时这一层是透明的：背景由 SurfaceView 提供，
+            // 这里铺黑会把画面盖住。
+            canvas.drawColor(Color.BLACK)
         }
         drawCursor(canvas)
     }
@@ -199,7 +230,9 @@ class ScreenView @JvmOverloads constructor(
 
     private fun mapPoint(x: Float, y: Float): IntArray? {
         if (dst.isEmpty) {
-            frame?.let { computeDst(it.width, it.height) }
+            val bmp = frame
+            if (bmp != null) computeDst(bmp.width, bmp.height)
+            else if (videoW > 0 && videoH > 0) computeDst(videoW, videoH)
         }
         if (dst.isEmpty) return null
         val nx = ((x - dst.left) / dst.width() * 65535f).toInt().coerceIn(0, 65535)
@@ -209,7 +242,7 @@ class ScreenView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (frame == null) return false
+        if (frame == null && videoW <= 0) return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

@@ -25,3 +25,9 @@ local.properties
 # ---- 开发过程截图（成品图在 docs/images）----
 tools/*.png
 tools/*.jpg
+
+# H.264 基准的产物
+pc/H264Bench/out.h264
+pc/H264Bench/decoded.png
+out_probe.h264
+out_probe.png

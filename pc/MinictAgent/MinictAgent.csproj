@@ -33,6 +33,7 @@
     <!-- 抓屏：DXGI Desktop Duplication。GDI 抓屏在这类无独显的机器上要 100ms，
          只有显卡读回才能把帧率从 9fps 拉到 30fps 以上。 -->
     <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.6.2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -41,12 +42,8 @@
          长句会吞字、没有标点、语气词全丢。这个模型自带标点，中英混说也不崩。
          想省空间可以换 sherpa-onnx-paraformer-zh-small（81MB），
          改 VoiceRecognizer.WarmUp 里的配置即可。 -->
-    <None Include="..\..\models\sense-voice\model.int8.onnx"
-          Link="models\sense-voice\model.int8.onnx"
-          CopyToOutputDirectory="PreserveNewest" />
-    <None Include="..\..\models\sense-voice\tokens.txt"
-          Link="models\sense-voice\tokens.txt"
-          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\models\sense-voice\model.int8.onnx" Link="models\sense-voice\model.int8.onnx" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\models\sense-voice\tokens.txt" Link="models\sense-voice\tokens.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

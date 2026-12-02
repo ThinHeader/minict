@@ -37,6 +37,10 @@ internal static class MsgType
     public const byte Stats = 0x40;
     public const byte Ping = 0x41;
     public const byte Pong = 0x42;
+
+    // H.264 专用：手机端丢了参考帧（切后台、丢包、刚连上）就要一个 IDR，
+    // 否则只能等下一个 GOP 边界，最多黑屏 2 秒。
+    public const byte RequestIdr = 0x43;
 }
 
 internal static class FrameCodec

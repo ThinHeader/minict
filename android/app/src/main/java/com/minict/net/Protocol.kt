@@ -31,6 +31,9 @@ object MsgType {
     const val STATS = 0x40
     const val PING = 0x41
     const val PONG = 0x42
+
+    /** H.264：丢了参考帧（切后台、刚连上、丢包）就向电脑要一个 IDR */
+    const val REQUEST_IDR = 0x43
 }
 
 class Frame(val type: Int, val payload: ByteArray)

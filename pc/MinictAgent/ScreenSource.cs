@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Drawing.Imaging;
 
 namespace MinictAgent;
@@ -151,6 +152,8 @@ internal sealed class ScreenSource : IDisposable
         {
             var size = _half ? $"{_srcW / 2}px 半尺寸"
                 : _opt.TargetWidth > 0 ? $"{_opt.TargetWidth}px" : $"{_srcW}px";
+            if (H264Enabled)
+                return $"{CaptureMode} H.264 {_srcW}×{_srcH} @{_opt.TargetFps}fps 8Mbps";
             return $"{CaptureMode} L{_level} {size} q{_opt.Quality} @{_opt.TargetFps}fps";
         }
     }
@@ -257,6 +260,164 @@ internal sealed class ScreenSource : IDisposable
 
     /// <summary>等待新帧的上限。用一帧的时间预算，超时就说明画面没动。</summary>
     private int WaitMs => Math.Clamp(1000 / Math.Max(1, _opt.TargetFps), 1, 50);
+
+    // ---- H.264 路径 ----
+
+    private H264Encoder? _h264;
+    private byte[] _bgraBuf = Array.Empty<byte>();
+
+    /// <summary>编码器是否就绪。握手时靠它决定告诉手机端 enc=h264 还是 jpeg。</summary>
+    public bool H264Enabled => _h264?.Ready == true;
+
+    private long _lastIdrRequestMs;
+
+    /// <summary>
+    /// 要一个 IDR。做了 400ms 节流：丢帧时每帧都会请求，不节流的话
+    /// 连续丢帧会让每一帧都变成关键帧，码率直接翻十倍。
+    /// </summary>
+    public void RequestKeyFrame()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastIdrRequestMs < 400) return;
+        _lastIdrRequestMs = now;
+        _h264?.RequestKeyFrame();
+    }
+
+    /// <summary>
+    /// 提前把编码器建好。握手 ACK 里要告诉手机端 enc 是什么，
+    /// 等到采第一帧才初始化就晚了 —— 那时手机已经按 jpeg 建好解码器。
+    /// </summary>
+    public void PrepareEncoder() => EnsureH264();
+
+    public string EncoderName => H264Enabled ? "h264" : "jpeg";
+
+    public long LastConvertMs => _h264?.LastConvertMs ?? 0;
+
+    private void EnsureH264()
+    {
+        int w = _srcW & ~1;
+        int h = _srcH & ~1;
+        if (_h264?.Ready == true && _h264.Width == w && _h264.Height == h) return;
+
+        _h264?.Dispose();
+        _h264 = null;
+        if (w < 16 || h < 16) return;
+
+        var enc = new H264Encoder { Gop = 60 };
+        if (enc.Initialize(w, h, 30, 8000))
+        {
+            _h264 = enc;
+            Debug.WriteLine($"[h264] 编码器就绪 {w}×{h} @ 8Mbps");
+        }
+        else
+        {
+            string why = string.IsNullOrEmpty(enc.LastError) ? "未知" : enc.LastError;
+            Debug.WriteLine("[h264] 初始化失败，继续用 JPEG：" + why);
+            try
+            {
+                File.AppendAllText(
+                    System.IO.Path.Combine(System.IO.Path.GetTempPath(), "minict-h264.log"),
+                    $"{DateTime.Now:HH:mm:ss} init failed: {why}{Environment.NewLine}");
+            }
+            catch { }
+            enc.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 抓一帧并编成 H.264（Annex B，带起始码）。
+    /// 返回 false 表示这一轮没有新画面（静态桌面 DXGI 不产帧），不是出错。
+    /// </summary>
+    public bool GrabH264(out byte[] data)
+    {
+        data = Array.Empty<byte>();
+
+        var screen = Screen.PrimaryScreen;
+        if (screen is null) return false;
+
+        var bounds = screen.Bounds;
+        if (bounds.Width <= 0 || bounds.Height <= 0) return false;
+
+        if (bounds.Width != _srcW || bounds.Height != _srcH)
+        {
+            _srcW = bounds.Width;
+            _srcH = bounds.Height;
+            FreeScaled();
+            _h264?.Dispose();
+            _h264 = null;
+        }
+
+        EnsureH264();
+        if (_h264 is null) return false;
+
+        try
+        {
+            _stopwatch.Restart();
+            SelectPath();
+            RetryDxgiIfPossible();
+
+            Bitmap? frame = null;
+            if (_path == Path.Dxgi)
+            {
+                bool ok = _dxgi!.TryGrab(WaitMs, false, out frame);
+                if (!ok)
+                {
+                    if (_dxgi.IsReady) return false;
+                    _path = Path.Undecided;
+                    _probeAt = 0;
+                    SelectPath();
+                }
+            }
+
+            if (_path == Path.Gdi)
+            {
+                _gdi ??= new DesktopCapture();
+                if (!_gdi.Grab(_srcW, _srcH, _srcW, _srcH, out frame)) return false;
+            }
+
+            if (frame is null) return false;
+
+            int stride = frame.Width * 4;
+            int bytes = stride * frame.Height;
+            if (_bgraBuf.Length < bytes) _bgraBuf = new byte[bytes];
+
+            var bd = frame.LockBits(
+                new Rectangle(0, 0, frame.Width, frame.Height),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                if (bd.Stride == stride)
+                {
+                    Marshal.Copy(bd.Scan0, _bgraBuf, 0, bytes);
+                }
+                else
+                {
+                    for (int row = 0; row < frame.Height; row++)
+                        Marshal.Copy(bd.Scan0 + row * bd.Stride, _bgraBuf, row * stride, stride);
+                }
+            }
+            finally
+            {
+                frame.UnlockBits(bd);
+            }
+
+            long tCopy = _stopwatch.ElapsedMilliseconds;
+
+            var nal = _h264.Encode(_bgraBuf.AsSpan(0, bytes), stride, Environment.TickCount64);
+            LastFrameCostMs = _stopwatch.ElapsedMilliseconds;
+            PerfLog.Record(tCopy, _h264.LastConvertMs, _h264.LastEncodeMs);
+
+            if (nal is null || nal.Length == 0) return false;
+            data = nal;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("[h264] 采集编码异常：" + ex.Message);
+            return false;
+        }
+    }
+
 
     /// <summary>
     /// 选采集路径：DXGI → GDI。
@@ -510,15 +671,28 @@ internal sealed class FramePump : IDisposable
             var sw = Stopwatch.StartNew();
             bool produced = false;
 
-            if (_source.GrabJpeg(out var jpeg) && jpeg.Length > 0)
+            // H.264 优先；没装上编码器就退回逐帧 JPEG。
+            // 两条路的产物都塞进同一个 Video 消息，包装格式（起始码）自带，
+            // 手机端靠握手里的 enc 决定交给 MediaCodec 还是 BitmapFactory。
+            byte[]? payload = null;
+            if (_source.H264Enabled)
             {
-                LastFrameBytes = jpeg.Length;
+                if (_source.GrabH264(out var nal) && nal.Length > 0) payload = nal;
+            }
+            else if (_source.GrabJpeg(out var jpeg) && jpeg.Length > 0)
+            {
+                payload = jpeg;
+            }
+
+            if (payload is not null)
+            {
+                LastFrameBytes = payload.Length;
                 produced = true;
 
                 IFrameSink[] snapshot;
                 lock (_sinkLock) snapshot = _sinks.ToArray();
                 foreach (var sink in snapshot)
-                    sink.PostFrame(jpeg);
+                    sink.PostFrame(payload);
             }
 
             long elapsedMs = sw.ElapsedMilliseconds;
@@ -540,7 +714,7 @@ internal sealed class FramePump : IDisposable
                 //
                 // 交互窗口里不判档：那时候的 budget 是 0，按它算必然「超预算」，
                 // 一操作就掉画质，松手又升回来，来回抖。
-                if (!hot)
+                if (!hot && !_source.H264Enabled)
                 {
                     double budget = Math.Max(1, budgetMs);
                     double cost = Math.Max(_source.LastFrameCostMs, _lastLoopMs);

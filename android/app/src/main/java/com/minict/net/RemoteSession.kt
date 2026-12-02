@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
 import org.json.JSONObject
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -49,6 +50,9 @@ class RemoteSession(
 
         /** 电脑回了窗口清单。[windows] 为空表示那边枚举不出来，不是连接问题。 */
         fun onWindowList(windows: List<WindowItem>) {}
+
+        /** H.264 的首个关键帧已经交给解码器，画面即将出来。 */
+        fun onVideoStarted() {}
     }
 
     data class SessionInfo(
@@ -59,6 +63,19 @@ class RemoteSession(
     )
 
     private data class OutFrame(val type: Int, val payload: ByteArray, val droppable: Boolean = false)
+
+    /**
+     * H.264 直通 Surface 的解码器。为 null 表示还在用 JPEG 路径。
+     *
+     * 只在 Surface 就绪后才建；Surface 一换（切后台、旋转）就整个重建，
+     * 并向电脑要一个新的 IDR —— 旧参考帧跟着旧 Surface 一起作废了。
+     */
+    private var h264: H264Decoder? = null
+    private var videoSurface: Surface? = null
+    private var encoderName = "jpeg"
+    private var frameWidth = 0
+    private var frameHeight = 0
+    private var gotFirstIdr = false
 
     private var socket: Socket? = null
     private var output: OutputStream? = null
@@ -118,6 +135,12 @@ class RemoteSession(
             try {
                 val sock = Socket()
                 sock.tcpNoDelay = true
+                // 接收缓冲压到 128KB（不到一帧）。默认值在 Android 上可以自动涨到
+                // 1MB 以上，等于替我们囤五六帧 —— 解码慢的时候画面就会稳定晚
+                // 200–300ms，而测出来的往返也会跟着虚高，看起来像网络问题。
+                try {
+                    sock.receiveBufferSize = 128 * 1024
+                } catch (_: Exception) { }
                 sock.connect(InetSocketAddress(device.host, device.port), CONNECT_TIMEOUT)
                 sock.soTimeout = 8000
                 socket = sock
@@ -140,6 +163,10 @@ class RemoteSession(
                     height = ackJson.optInt("h", device.height),
                     encoder = ackJson.optString("enc", "jpeg")
                 )
+
+                encoderName = info.encoder
+                frameWidth = info.width
+                frameHeight = info.height
 
                 sock.soTimeout = 0
 
@@ -164,10 +191,14 @@ class RemoteSession(
             val frame = frameReader.read() ?: break
             when (frame.type) {
                 MsgType.VIDEO -> {
-                    // 解码后的位图从池子里取，画完由 ScreenView 交还，
-                    // 稳态下不再产生 8MB/帧 的分配。
-                    val bitmap = decode(frame.payload) ?: continue
-                    submitFrame(bitmap)
+                    if (encoderName == "h264") {
+                        feedH264(frame.payload)
+                    } else {
+                        // 解码后的位图从池子里取，画完由 ScreenView 交还，
+                        // 稳态下不再产生 8MB/帧 的分配。
+                        val bitmap = decode(frame.payload) ?: continue
+                        submitFrame(bitmap)
+                    }
                 }
                 MsgType.STATS -> {
                     try {
@@ -261,12 +292,71 @@ class RemoteSession(
         bitmap.recycle()
     }
 
+    // ---- H.264 直通 ----
+
+    /**
+     * 交给视频层渲染的 Surface。SurfaceView 的 surfaceCreated / destroyed
+     * 都会调到这里，null 表示当前没有可用画面。
+     */
+    fun setVideoSurface(surface: Surface?) {
+        synchronized(this) {
+            videoSurface = surface
+            h264?.release()
+            h264 = null
+            gotFirstIdr = false
+        }
+        // 新 Surface 上没有旧参考帧了，必须重新要一个 IDR
+        if (surface != null && encoderName == "h264") requestIdr()
+    }
+
+    private fun requestIdr() {
+        send(MsgType.REQUEST_IDR, ByteArray(0))
+    }
+
+    /**
+     * 收一帧 H.264 就往 MediaCodec 里塞一帧。首帧要顺带把 SPS/PPS 扒出来建解码器。
+     */
+    private fun feedH264(payload: ByteArray) {
+        val dec: H264Decoder
+        synchronized(this) {
+            var cur = h264
+            if (cur == null) {
+                val surface = videoSurface ?: return
+
+                val sps = AnnexB.find(payload, 7)
+                val pps = AnnexB.find(payload, 8)
+                if (sps == null || pps == null) {
+                    // 这一帧不是 IDR 开头（可能连上时正好赶上 P 帧），
+                    // 没有参数集就建不了解码器，管电脑要一个 IDR 重来。
+                    requestIdr()
+                    return
+                }
+
+                cur = H264Decoder(surface)
+                if (!cur.configure(frameWidth, frameHeight, sps, pps)) {
+                    Log.w(TAG, "H.264 解码器建不起来，退回 JPEG 请求")
+                    requestIdr()
+                    return
+                }
+                h264 = cur
+                gotFirstIdr = false
+            }
+            dec = cur
+        }
+
+        dec.feed(payload)
+
+        if (!gotFirstIdr && AnnexB.hasIdr(payload)) {
+            gotFirstIdr = true
+            main.post { listener.onVideoStarted() }
+        }
+    }
+
     /**
      * 交给主线程显示。上一帧还没画上去就被替换掉是正常的，也是想要的：
      * 只保证主线程最终拿到"最新"那一帧。被替换的位图直接还池。
      */
-    private fun submitFrame(bitmap: Bitmap) {
-        val dropped: Bitmap?
+    private fun submitFrame(bitmap: Bitmap) {        val dropped: Bitmap?
         val needPost: Boolean
         synchronized(frameLock) {
             dropped = pendingFrame
@@ -380,6 +470,13 @@ class RemoteSession(
     fun close(reason: String = "已断开") {
         if (!running) return
         running = false
+
+        synchronized(this) {
+            h264?.release()
+            h264 = null
+            videoSurface = null
+            gotFirstIdr = false
+        }
 
         synchronized(outLock) {
             outQueue.clear()

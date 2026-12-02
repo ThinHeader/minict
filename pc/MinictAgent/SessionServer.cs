@@ -69,7 +69,13 @@ internal sealed class Session : IFrameSink
     {
         // 只保留最新一帧。上一帧还没发出去就被替换掉是正常的：
         // 远控要的是「最新那一刻」，中间帧没有价值，排队只会越用越滞后。
-        Interlocked.Exchange(ref _pendingFrame, jpeg);
+        //
+        // 但 H.264 不能这么丢：P 帧引用上一帧，中间少一帧，后面的帧就全解错了，
+        // 表现是画面糊成一片直到下一个 IDR。所以丢帧之后立刻要一个关键帧，
+        // 让参考链重新接上。
+        var dropped = Interlocked.Exchange(ref _pendingFrame, jpeg);
+        if (dropped is not null && _pump.Source.H264Enabled)
+            _pump.Source.RequestKeyFrame();
         _wake.Set();
     }
 
@@ -312,6 +318,11 @@ internal sealed class Session : IFrameSink
                 // 干净的往返时间。以前回的是空包，只能证明「通」，量不出「多快」。
                 Send(MsgType.Pong, payload);
                 break;
+
+            case MsgType.RequestIdr:
+                // 手机端丢参考帧了（切后台回来、丢包），让它下帧拿到 IDR 而不是等 GOP
+                _server.RequestKeyFrame();
+                break;
         }
     }
 
@@ -361,6 +372,9 @@ internal sealed class SessionServer : IDisposable
 
     public bool AllowControl { get; set; } = true;
 
+    /// <summary>手机端要一个 IDR。转给采集泵，下一帧编成关键帧。</summary>
+    public void RequestKeyFrame() => _pump.Source.RequestKeyFrame();
+
     public VoiceRecognizer Voice { get; }
 
     public int SessionCount
@@ -373,6 +387,10 @@ internal sealed class SessionServer : IDisposable
         _options = options;
         _pump = pump;
         Voice = voice;
+
+        // 先把 H.264 编码器建起来，握手时才能如实告诉手机端 enc=h264。
+        // 失败也没关系，采集线程会继续用 JPEG，握手就报 jpeg。
+        _pump.Source.PrepareEncoder();
 
         // 现在的引擎是非流式（SenseVoice），松手才出整段文字，没有中间结果。
         // 手机端不需要改：它只是收不到 VOICE_PARTIAL 而已。
@@ -481,8 +499,11 @@ internal sealed class SessionServer : IDisposable
                 }
                 catch { }
 
-                var ack = $"{{\"name\":{Quote(Environment.MachineName)},\"w\":{_pump.Source.SourceWidth},\"h\":{_pump.Source.SourceHeight},\"enc\":\"jpeg\",\"fps\":{_pump.Source.TargetFps}}}";
+                var ack = $"{{\"name\":{Quote(Environment.MachineName)},\"w\":{_pump.Source.SourceWidth},\"h\":{_pump.Source.SourceHeight},\"enc\":\"{_pump.Source.EncoderName}\",\"fps\":{_pump.Source.TargetFps}}}";
                 session.SendTextDirect(MsgType.HelloAck, ack);
+
+                // 新客户端第一帧必须是 IDR，否则它没有参考帧，解出来是花屏
+                if (_pump.Source.H264Enabled) _pump.Source.RequestKeyFrame();
 
                 lock (_sessions) _sessions.Add(session);
 
