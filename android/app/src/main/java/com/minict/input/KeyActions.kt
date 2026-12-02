@@ -61,7 +61,7 @@ object KeyActions {
 
     private val all: List<KeyAction> = listOf(
         // ---- 基础 ----
-        KeyAction("enter", "OK", 0x0D, group = gBasic),
+        KeyAction("enter", "回车", 0x0D, group = gBasic),
         KeyAction("esc", "Esc", 0x1B, group = gBasic),
         KeyAction("backspace", "退格", 0x08, group = gBasic),
         KeyAction("delete", "Del", 0x2E, group = gBasic),

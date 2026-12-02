@@ -3,89 +3,63 @@ package com.minict.input
 import android.content.Context
 
 /**
- * 键位面板的落盘状态：13 个槽位各映射哪个动作、面板展开与否、拖到哪儿了。
+ * 键位面板的落盘状态：16 个槽位各映射哪个动作、面板展开与否、拖到哪儿了。
  *
  * 存 id 不存 index —— 以后往目录里插新按键时，老用户的映射不会错位。
  */
 class KeyMapStore(context: Context) {
 
     companion object {
-        /** 5 个方向盘槽位 + 3×4 网格 = 17。 */
-        const val SLOT_COUNT = 17
+        /** 4×4 平铺 = 16 个槽位。 */
+        const val SLOT_COUNT = 16
 
         /**
-         * 默认键位，顺序与界面一致：
-         * 0–4 是方向盘（上 / 下 / 窗口列表 / 回上一个窗口 / 中间 OK），5–16 是下面 3×4 的功能键。
+         * 默认键位，顺序与界面一致（行优先）：
          *
-         * 方向盘左右不放方向键而放切应用：远控时最常做的是在两三个窗口之间跳，
-         * 方向键留在网格里（还能拿来选字、翻页）。
+         * ```
+         * Esc   退格  回车  Del
+         * ←     ↑     ↓     →
+         * 复制  粘贴  剪切  撤销
+         * 全选  保存  Tab   切窗
+         * ```
          *
-         * 左边给「窗口列表」而不是 Alt+Tab：切换器在远端屏幕上一闪，
-         * 手机这边根本看不清切到了哪个，拉清单点选才是一次到位。
-         * 右边留 Alt+Tab，两个窗口来回倒的时候比开列表快。
+         * 方向键排成一行而不是摆成十字：远控里方向键是用来选字、翻页、菜单上下走的，
+         * 一次只按一个，从来不需要「拇指压在中间四向推」那种遥控器手感，
+         * 而十字要吃掉整整 150dp 的高度——那点高度现在给了语音条。
          */
         val DEFAULT_SLOTS = listOf(
-            "up", "down", "windowlist", "alttab", "enter",
+            "esc", "backspace", "enter", "delete",
+            "left", "up", "down", "right",
             "copy", "paste", "cut", "undo",
-            "selectall", "save", "esc", "backspace",
-            "left", "right", "delete", "tab"
+            "selectall", "save", "tab", "alttab"
         )
 
-        private const val KEY_SLOTS = "slots_v1"
-        private const val KEY_OPEN = "pad_open_v1"
-        private const val KEY_X = "pad_x_v1"
-        private const val KEY_Y = "pad_y_v1"
+        private const val KEY_SLOTS = "slots_v2"
+        private const val KEY_LAYOUT = "layout_v"
+        private const val KEY_OPEN = "pad_open_v2"
+        private const val KEY_X = "pad_x_v2"
+        private const val KEY_Y = "pad_y_v2"
         private const val KEY_HINT = "pad_hint_v1"
 
-        /** 上一版的槽位数。用户改过的映射要能带过来。 */
-        private const val LEGACY_SLOT_COUNT = 13
-
-        /** 上一版的默认键位。用来判断老用户到底改过没有。 */
-        private val LEGACY_DEFAULTS = listOf(
-            "up", "down", "left", "right", "enter",
-            "esc", "win", "apps", "volup",
-            "backspace", "delete", "tab", "voldown"
-        )
-
-        /** 17 槽的第一版默认（方向盘左右是切窗 / 反切）。升上来的一律换新默认。 */
-        private val PREV_DEFAULTS_17 = listOf(
-            "up", "down", "alttab", "alttabrev", "enter",
-            "copy", "paste", "cut", "undo",
-            "selectall", "save", "esc", "backspace",
-            "left", "right", "delete", "tab"
-        )
+        /**
+         * 布局版本。面板重排过（方向盘 → 平铺），旧槽位和新槽位没有任何位置对应关系，
+         * 硬迁移只会拼出一个谁也看不懂的键位表，所以直接换新默认。
+         * 用户自己改过的映射确实会丢一次——这是重排的代价，长按标题可以随时重设。
+         */
+        private const val LAYOUT_VERSION = 2
     }
 
     private val sp = context.applicationContext.getSharedPreferences("minict_pad", Context.MODE_PRIVATE)
 
     fun slotIds(): List<String> {
+        if (sp.getInt(KEY_LAYOUT, 1) < LAYOUT_VERSION) {
+            sp.edit().putInt(KEY_LAYOUT, LAYOUT_VERSION).remove(KEY_SLOTS).apply()
+            return DEFAULT_SLOTS
+        }
+
         val raw = sp.getString(KEY_SLOTS, null) ?: return DEFAULT_SLOTS
         val parts = raw.split("|")
-
-        if (parts.size == SLOT_COUNT) {
-            // 从 17 槽第一版默认升上来的（方向盘左还是「切窗」）也换新默认，
-            // 否则用户永远看不到新的「窗口列表」入口——他压根没改过，不该被当成自定义。
-            if (parts == PREV_DEFAULTS_17) {
-                sp.edit().putString(KEY_SLOTS, DEFAULT_SLOTS.joinToString("|")).apply()
-                return DEFAULT_SLOTS
-            }
-            return parts
-        }
-
-        // 13 槽的老配置：如果还是老默认（等于没改过），直接换成新默认——
-        // 新默认才有「切窗 / 反切 / 复制 / 粘贴」，让用户升级就看得到。
-        // 真改过的，保留他改的那 13 个，把新增的 4 个补在末尾。
-        if (parts.size == LEGACY_SLOT_COUNT) {
-            val merged = if (parts == LEGACY_DEFAULTS) {
-                DEFAULT_SLOTS
-            } else {
-                parts + DEFAULT_SLOTS.drop(LEGACY_SLOT_COUNT)
-            }
-            sp.edit().putString(KEY_SLOTS, merged.joinToString("|")).apply()
-            return merged
-        }
-
-        return DEFAULT_SLOTS
+        return if (parts.size == SLOT_COUNT) parts else DEFAULT_SLOTS
     }
 
     fun setSlot(index: Int, id: String) {
@@ -96,7 +70,10 @@ class KeyMapStore(context: Context) {
     }
 
     fun resetSlots() {
-        sp.edit().remove(KEY_SLOTS).apply()
+        sp.edit()
+            .remove(KEY_SLOTS)
+            .putInt(KEY_LAYOUT, LAYOUT_VERSION)
+            .apply()
     }
 
     var isOpen: Boolean
