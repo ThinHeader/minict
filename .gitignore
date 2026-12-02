@@ -1,0 +1,27 @@
+# ---- 构建产物 ----
+bin/
+obj/
+out/
+build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+*.exe
+*.dll
+*.pdb
+
+# ---- 语音模型（239MB，单文件超过 GitHub 100MB 上限，不入库）----
+# 下载方式见 README「语音模型怎么装」
+models/sense-voice/
+
+# ---- 本地环境 ----
+local.properties
+*.log
+.vs/
+.idea/
+*.user
+
+# ---- 开发过程截图（成品图在 docs/images）----
+tools/*.png
+tools/*.jpg

@@ -1,0 +1,13 @@
+# 统一按 LF 存库，Windows 检出时再转；避免每次 add 都刷一堆警告
+* text=auto eol=crlf
+
+*.sh text eol=lf
+*.py text eol=lf
+
+# 二进制，别做行尾转换
+*.png binary
+*.jpg binary
+*.wav binary
+*.onnx binary
+*.exe binary
+*.apk binary

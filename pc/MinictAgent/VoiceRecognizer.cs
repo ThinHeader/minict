@@ -1,0 +1,550 @@
+using NAudio.Wave;
+using SherpaOnnx;
+
+namespace MinictAgent;
+
+/// <summary>
+/// 被控端语音识别（按住说话）。
+///
+/// 两种音频来源：
+/// 1. <b>手机麦克风（默认）</b>——手机就在嘴边，一定收得到人声。音频走局域网送到本机，
+///    识别仍在本机跑。这是主路径：真实场景里电脑可能没有麦克风、或者桌面麦离人三米远。
+/// 2. <b>本机麦克风</b>——手机没给权限、或者想直接用电脑说话时的退路。
+///
+/// 为什么识别不放在手机上：国内大量安卓机没有系统语音服务，或者被厂商换成了
+/// 必须联网登录的自家语音助手，主控端随时"找不到服务"。
+/// 放在被控端，结果直接落到当前焦点窗口，音频也只在本机内网转一圈。
+///
+/// 引擎选 sherpa-onnx 而不是系统 SAPI：很多精简版/虚拟机 Windows 里 SAPI 只留下
+/// 注册表 Token，对应 COM 类根本没注册，InstalledRecognizers() 能枚举，
+/// 但一 new SpeechRecognitionEngine() 就抛 "not available on this system"。
+/// sherpa-onnx 自带 native 运行时和模型，离线、CPU 可跑、10 倍实时。
+/// </summary>
+internal sealed class VoiceRecognizer : IDisposable
+{
+    // 没有 Partial（边说边出字）事件：换成的 SenseVoice 是非流式模型，
+    // 必须看完整句才能解码。协议里的 VOICE_PARTIAL(0x32) 保留着，
+    // 以后要接流式模型时再加回来，手机端不用改。
+    public event Action<string>? Final;
+    public event Action<string>? Failed;
+
+    /// <summary>生命周期锁：只管 _mic / _active 的替换。绝不跨 StopRecording 持有。</summary>
+    private readonly object _stateLock = new();
+
+    /// <summary>音频锁：管 _pcm 的累积和快照。</summary>
+    private readonly object _audioLock = new();
+
+    private readonly string _modelDir;
+
+    private OfflineRecognizer? _recognizer;
+    private WaveInEvent? _mic;
+    private VoiceOverlayForm? _overlay;
+
+    /// <summary>
+    /// 这一句累积的采样。非流式识别必须攒够整段才能解，
+    /// 一句话按 10 秒算也就 160k 个 float（640KB），内存不是问题。
+    /// </summary>
+    private readonly List<float> _pcm = new();
+
+    /// <summary>句子序号。解码放到线程池以后，用它丢弃上一句迟到的结果。</summary>
+    private int _session;
+
+    private volatile bool _active;
+    private volatile bool _remote;
+    private volatile bool _loading;
+    private bool _collecting;
+    private bool _disposed;
+    private string _lastError = "";
+    private int _level;
+
+    // 一次说话期间的统计，用来区分"没数据""静音""说了但没识别出来"
+    private int _peak;
+    private long _samples;
+
+    private int _deviceNumber = -1;
+
+    public bool IsReady { get; private set; }
+    public bool IsActive => _active;
+
+    /// <summary>当前这一句是不是在用手机麦克风。</summary>
+    public bool IsRemote => _remote;
+
+    public string EngineName { get; private set; } = "正在加载模型…";
+
+    /// <summary>本机录音设备名，界面上要显示出来——否则用户永远不知道在录哪个设备。</summary>
+    public string MicName { get; private set; } = "未选择";
+
+    /// <summary>
+    /// 强制用本机麦克风。手机按住说话时如果打开这个，就忽略手机上传的音频。
+    /// 给"电脑本来就有好麦克风"的场景留的开关，默认关闭。
+    /// </summary>
+    public bool ForceLocalMic { get; set; }
+
+    /// <summary>当前实际音源，界面显示用。</summary>
+    public string SourceName => _remote ? "手机麦克风" : MicName;
+
+    /// <summary>上一次识别结果或错误，给界面用。</summary>
+    public string LastMessage { get; private set; } = "";
+
+    /// <summary>上一次是不是失败，界面据此决定用红色还是灰色显示。</summary>
+    public bool LastFailed { get; private set; }
+
+    public VoiceRecognizer(string modelDir)
+    {
+        _modelDir = modelDir;
+        _deviceNumber = MicSelector.ResolveByName(AgentConfig.Get("mic"), out string resolved);
+        MicName = resolved;
+        Log($"本机录音设备: [{_deviceNumber}] {resolved}");
+    }
+
+    private static void Log(string message)
+    {
+        try
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "minict-voice.log");
+            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss} {message}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    /// <summary>切换本机录音设备并记住选择。</summary>
+    public void SetDevice(int index, string name)
+    {
+        _deviceNumber = index;
+        MicName = name;
+        AgentConfig.Set("mic", name);
+        Log($"切换录音设备: [{index}] {name}");
+    }
+
+    /// <summary>
+    /// 模型加载要几秒，必须放后台，否则第一句话按下去要干等。
+    /// 程序启动就预热，等用户第一次按住时已经准备好了。
+    /// </summary>
+    public void WarmUp()
+    {
+        if (_loading || IsReady || _disposed) return;
+        _loading = true;
+
+        Task.Run(() =>
+        {
+            try
+            {
+                var model = Path.Combine(_modelDir, "model.int8.onnx");
+                var tokens = Path.Combine(_modelDir, "tokens.txt");
+
+                foreach (var f in new[] { model, tokens })
+                {
+                    if (!File.Exists(f))
+                    {
+                        _lastError = "缺少语音模型文件：" + Path.GetFileName(f);
+                        Log(_lastError + "  目录=" + _modelDir);
+                        EngineName = "模型缺失";
+                        return;
+                    }
+                }
+
+                var config = new OfflineRecognizerConfig();
+                config.FeatConfig.SampleRate = 16000;
+                config.FeatConfig.FeatureDim = 80;
+                config.ModelConfig.SenseVoice.Model = model;
+                // auto = 让它自己判中/英/日/韩/粤。技术词夹英文时不会硬翻成中文谐音。
+                config.ModelConfig.SenseVoice.Language = "auto";
+                // 加逆文本规整：数字、日期会出成「2024 年 3 月」而不是逐字
+                config.ModelConfig.SenseVoice.UseInverseTextNormalization = 1;
+                config.ModelConfig.Tokens = tokens;
+                config.ModelConfig.NumThreads = 2;
+                config.ModelConfig.Provider = "cpu";
+                config.ModelConfig.Debug = 0;
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var rec = new OfflineRecognizer(config);
+                sw.Stop();
+
+                lock (_audioLock)
+                {
+                    _recognizer = rec;
+                }
+
+                IsReady = true;
+                EngineName = $"sherpa-onnx SenseVoice · 加载 {sw.ElapsedMilliseconds}ms";
+
+                Log($"模型加载完成 {sw.ElapsedMilliseconds}ms, 目录={_modelDir}");
+            }
+            catch (Exception ex)
+            {
+                _lastError = $"模型加载失败：{ex.GetType().Name} {ex.Message}";
+                EngineName = "模型加载失败";
+                Log(_lastError);
+            }
+            finally
+            {
+                _loading = false;
+            }
+        });
+    }
+
+    /// <summary>本机麦克风开始识别（界面上的"试一下语音"按钮、或手机没权限时的退路）。</summary>
+    public void Start() => StartCore(false);
+
+    /// <summary>手机麦克风开始识别：不开本机录音设备，等主控端把 PCM 推上来。</summary>
+    public void StartRemote() => StartCore(true);
+
+    private void StartCore(bool remote)
+    {
+        if (_disposed) return;
+
+        if (!IsReady)
+        {
+            Fail(string.IsNullOrEmpty(_lastError) ? "语音模型还在加载，稍等一下再说" : _lastError);
+            return;
+        }
+
+        if (_active) Stop();
+
+        WaveInEvent? mic = null;
+
+        if (!remote)
+        {
+            // 设备可能在两次说话之间被拔掉或重排，每次开录都重新解析一次
+            if (!string.IsNullOrWhiteSpace(AgentConfig.Get("mic")))
+            {
+                _deviceNumber = MicSelector.ResolveByName(AgentConfig.Get("mic"), out string resolved);
+                MicName = resolved;
+            }
+
+            mic = new WaveInEvent
+            {
+                DeviceNumber = _deviceNumber,
+                WaveFormat = new WaveFormat(16000, 16, 1),
+                BufferMilliseconds = 100,
+                NumberOfBuffers = 4
+            };
+            mic.DataAvailable += OnAudio;
+            mic.RecordingStopped += (_, e) =>
+            {
+                if (e.Exception is not null) Log("录音异常: " + e.Exception.Message);
+            };
+        }
+
+        lock (_audioLock)
+        {
+            _pcm.Clear();
+            _collecting = true;
+            _peak = 0;
+            _samples = 0;
+        }
+
+        _remote = remote;
+
+        lock (_stateLock)
+        {
+            _mic = mic;
+            _active = true;
+        }
+
+        if (remote)
+        {
+            Log("开始接收手机音频（手机麦克风）");
+            ShowOverlay();
+            return;
+        }
+
+        try
+        {
+            mic!.StartRecording();
+        }
+        catch (Exception ex)
+        {
+            _lastError = $"麦克风打开失败（{MicName}）：{ex.Message}";
+            Log(_lastError);
+            StopInternal();
+            Fail(_lastError);
+            return;
+        }
+
+        Log($"开始录音 [{_deviceNumber}] {MicName}");
+        ShowOverlay();
+    }
+
+    /// <summary>
+    /// 主控端上传的 PCM（16k / mono / s16le）。只有当前这句确实在等手机音频时才吃，
+    /// 否则掉线的旧包会把新一轮识别污染掉。
+    /// </summary>
+    public void FeedRemote(byte[] pcm)
+    {
+        if (!_active || !_remote) return;
+        ProcessPcm(pcm, pcm.Length);
+    }
+
+    private void OnAudio(object? sender, WaveInEventArgs e) => ProcessPcm(e.Buffer, e.BytesRecorded);
+
+    /// <summary>
+    /// 两种音源共用一条取值路径，保证行为完全一致。
+    ///
+    /// 这里只累积、不解码。用的是非流式模型（SenseVoice）：它要把整句话一次性看全
+    /// 才能给出带标点的结果，边收边解是没有意义的。代价是松手后才出字，
+    /// 换来的是准确率高一个档——用户抱怨的"效果很差"就是 14M 流式模型的锅。
+    /// </summary>
+    private void ProcessPcm(byte[] buffer, int bytes)
+    {
+        lock (_audioLock)
+        {
+            // _collecting 在 Stop 取完快照后立刻清零。
+            // 录音设备/网络线程总有一两个在途的 buffer，不挡住它们会污染下一句。
+            if (!_collecting) return;
+
+            try
+            {
+                int count = bytes / 2;
+                if (count == 0) return;
+
+                var samples = new float[count];
+                long sumSquares = 0;
+
+                for (int i = 0; i < count; i++)
+                {
+                    short s = BitConverter.ToInt16(buffer, i * 2);
+                    samples[i] = s / 32768f;
+                    sumSquares += (long)s * s;
+
+                    int abs = s < 0 ? -s : s;
+                    if (abs > _peak) _peak = abs;
+                }
+
+                _samples += count;
+                _pcm.AddRange(samples);
+
+                // 真实电平驱动音波浮窗，别用随机数糊弄
+                double rms = Math.Sqrt(sumSquares / (double)count);
+                _level = Math.Clamp((int)(rms / 8000.0 * 100), 0, 100);
+                _overlay?.SetLevel(_level);
+
+                // 录音时长要看得见——非流式没有中间文字，这是唯一的"还在录"反馈
+                double secs = _samples / 16000.0;
+                _overlay?.SetState("正在聆听…", $"{secs:F1} 秒");
+            }
+            catch (Exception ex)
+            {
+                Log("采集异常: " + ex.Message);
+            }
+        }
+    }
+
+    public void Stop()
+    {
+        WaveInEvent? mic;
+
+        lock (_stateLock)
+        {
+            if (!_active) return;
+            _active = false;
+            mic = _mic;
+            _mic = null;
+        }
+
+        // 关键：StopRecording 必须在锁外调用。
+        // WinMM 的 waveInReset 要等录音线程把所有缓冲区还回来，
+        // 而录音线程的回调正在等 _audioLock —— 持锁调用就是死锁，
+        // 现象是按了松手以后界面卡住、麦克风指示灯一直亮着。
+        if (mic is not null)
+        {
+            try { mic.StopRecording(); } catch { }
+            try { mic.Dispose(); } catch { }
+        }
+
+        bool remote = _remote;
+        string source = SourceName;
+
+        float[] audio;
+        int peak;
+        long samples;
+
+        lock (_audioLock)
+        {
+            // 取完快照立刻停止收集：录音线程/网络线程可能还有一两个在途 buffer
+            _collecting = false;
+            audio = _pcm.ToArray();
+            _pcm.Clear();
+            peak = _peak;
+            samples = _samples;
+        }
+
+        _remote = false;
+
+        double seconds = samples / 16000.0;
+
+        // 解码放到线程池：一句 10 秒的音频要 1–2 秒，
+        // 在 TCP 接收线程上同步跑会把松手后的输入事件全堵在 socket 缓冲里。
+        int mySession = Interlocked.Increment(ref _session);
+
+        _overlay?.SetState("正在识别…", $"{seconds:F1} 秒");
+
+        Task.Run(() => FinishDecode(mySession, audio, peak, samples, seconds, remote, source));
+    }
+
+    /// <summary>整段解码 + 结果分类。跑在线程池上，不占接收线程。</summary>
+    private void FinishDecode(
+        int mySession, float[] audio, int peak, long samples, double seconds, bool remote, string source)
+    {
+        if (_disposed) return;
+
+        string text = "";
+
+        if (audio.Length > 0)
+        {
+            OfflineRecognizer? rec;
+            lock (_audioLock) rec = _recognizer;
+
+            if (rec is not null)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    using var stream = rec.CreateStream();
+                    stream.AcceptWaveform(16000, audio);
+                    rec.Decode(stream);
+                    text = (stream.Result.Text ?? "").Trim();
+                    sw.Stop();
+                    Log($"解码 {sw.ElapsedMilliseconds}ms / {seconds:F2}s 音频");
+                }
+                catch (Exception ex)
+                {
+                    Log("解码异常: " + ex.Message);
+                }
+            }
+        }
+
+        // 上一句迟到的结果不要覆盖这一句的状态
+        if (mySession != Volatile.Read(ref _session)) return;
+
+        Log($"停止识别 来源={source}  采样={seconds:F2}s  峰值={peak}  识别=「{text}」");
+
+        _overlay?.SetState("完成", text);
+        _overlay?.FadeOut();
+
+        // 三种空结果的成因完全不同，分开报，否则用户只能一直"再试一次"
+        if (text.Length == 0)
+        {
+            string message;
+
+            if (samples == 0)
+            {
+                message = remote
+                    ? "没收到手机音频，检查手机的麦克风权限"
+                    : $"麦克风没有数据（{source}）";
+            }
+            else if (peak <= 20)
+            {
+                message = remote
+                    ? $"手机麦克风没有声音（峰值 {peak}），说话时靠近手机一点"
+                    : MicSelector.IsVirtual(MicName)
+                        ? $"当前麦克风是虚拟声卡（{MicName}），听不到人声，请在托盘切换输入设备"
+                        : $"麦克风没有声音（{MicName}），检查是否被静音";
+            }
+            else if (seconds < 0.35)
+            {
+                message = "说话时间太短";
+            }
+            else
+            {
+                message = $"没有听清（峰值 {peak}），再试一次";
+            }
+
+            LastMessage = message;
+            LastFailed = true;
+            Failed?.Invoke(message);
+            return;
+        }
+
+        LastMessage = text;
+        LastFailed = false;
+        Final?.Invoke(text);
+    }
+
+    private void StopInternal()
+    {
+        lock (_stateLock)
+        {
+            _active = false;
+            var mic = _mic;
+            _mic = null;
+            if (mic is not null)
+            {
+                try { mic.DataAvailable -= OnAudio; } catch { }
+                try { mic.StopRecording(); } catch { }
+                try { mic.Dispose(); } catch { }
+            }
+        }
+
+        lock (_audioLock)
+        {
+            _collecting = false;
+            _pcm.Clear();
+        }
+
+        _remote = false;
+    }
+
+    private void Fail(string message)
+    {
+        LastMessage = message;
+        LastFailed = true;
+
+        // 模型缺失之类的错误也要浮出来，否则用户按了没反应、手机只收到一行文字
+        if (_overlay is null || _overlay.IsDisposed)
+            ShowOverlay();
+
+        _overlay?.SetState("语音不可用", message);
+        _overlay?.FadeOut();
+        Failed?.Invoke(message);
+    }
+
+    private void ShowOverlay()
+    {
+        var host = InputInjector.UiMarshalTarget;
+        if (host is null || host.IsDisposed) return;
+
+        try
+        {
+            host.BeginInvoke(new Action(() =>
+            {
+                if (_overlay is null || _overlay.IsDisposed)
+                    _overlay = new VoiceOverlayForm();
+
+                _overlay.ShowForRecognition(EngineName);
+            }));
+        }
+        catch (Exception ex)
+        {
+            Log("浮窗显示失败: " + ex.Message);
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+
+        // 让在途的解码结果作废，别往已经关掉的窗口里粘字
+        Interlocked.Increment(ref _session);
+
+        StopInternal();
+
+        OfflineRecognizer? rec;
+        lock (_audioLock)
+        {
+            rec = _recognizer;
+            _recognizer = null;
+        }
+        if (rec is not null)
+        {
+            try { rec.Dispose(); } catch { }
+        }
+
+        var overlay = _overlay;
+        _overlay = null;
+        if (overlay is not null && !overlay.IsDisposed)
+        {
+            try { overlay.BeginInvoke(new Action(() => overlay.Dispose())); } catch { }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!--
+      钉在 .NET Framework 4.7.2 而不是 net8：安装器要能在**裸机**上双击就跑。
+      net8 自包含要带 170MB 运行时，等于把安装包撑大一倍；
+      4.7.2 是 Win10 1709+ / Win11 全系内置组件，目标机不需要装任何东西。
+      编译用 dotnet + Microsoft.NETFramework.ReferenceAssemblies 包，不依赖本机装 SDK。
+    -->
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>MinictSetup</AssemblyName>
+    <RootNamespace>MinictSetup</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <Company>Minict</Company>
+    <Product>Minict 被控端</Product>
+    <DebugType>none</DebugType>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+  </ItemGroup>
+
+</Project>

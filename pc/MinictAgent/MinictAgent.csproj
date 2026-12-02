@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>MinictAgent</AssemblyName>
+    <RootNamespace>MinictAgent</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <!--
+      绝对不要开 InvariantGlobalization。
+      SAPI 的 InstalledRecognizers() 依赖真实的 CultureInfo，
+      在 invariant 模式下会返回空集合，表现就是「系统明明装了中文识别却报没有引擎」。
+    -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 离线中文语音识别。不依赖系统 SAPI：大量精简版/虚拟机镜像里
+         SAPI 识别器只在注册表留了 Token，COM 类根本没注册，一实例化就报
+         "Speech Recognition is not available on this system"。 -->
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.3" />
+    <!-- 麦克风采集 -->
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- SenseVoice 非流式中文识别（int8，239MB）。
+         换掉原来的 streaming-zipformer-zh-14M：14M 参数太小，
+         长句会吞字、没有标点、语气词全丢。这个模型自带标点，中英混说也不崩。
+         想省空间可以换 sherpa-onnx-paraformer-zh-small（81MB），
+         改 VoiceRecognizer.WarmUp 里的配置即可。 -->
+    <None Include="..\..\models\sense-voice\model.int8.onnx"
+          Link="models\sense-voice\model.int8.onnx"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\models\sense-voice\tokens.txt"
+          Link="models\sense-voice\tokens.txt"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

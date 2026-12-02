@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Minict</string>
+    <string name="tagline">局域网多机控制台</string>
+    <string name="scanning">正在搜索同一局域网内的电脑…</string>
+    <string name="no_device">没有发现设备。确认电脑端已启动，并且手机和电脑在同一个 Wi-Fi 下。</string>
+    <string name="manual_add">手动输入 IP</string>
+    <string name="rescan">重新搜索</string>
+    <string name="connect">连接</string>
+    <string name="voice_hint">按住说话，电脑端识别后直接上屏</string>
+    <string name="btn_voice">语音</string>
+</resources>
