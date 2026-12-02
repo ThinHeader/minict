@@ -63,6 +63,18 @@ internal sealed class VoiceRecognizer : IDisposable
 
     private int _deviceNumber = -1;
 
+    /// <summary>上一次收到手机音频的时刻（TickCount64），看门狗用。</summary>
+    private long _lastAudioAt;
+
+    /// <summary>
+    /// 看门狗：手机一直在按着、音频却停了 1.5 秒，就自动收麦。
+    ///
+    /// 手机端松手那一刻如果正好锁屏、切后台、Wi-Fi 瞬断，VOICE_STOP 就发不出来，
+    /// 电脑这头会一直以为用户在说话：麦克风开着、浮窗挂着、后面所有语音请求都被顶掉。
+    /// 这个状态不能靠对端保证，只能自己兜。
+    /// </summary>
+    private readonly System.Threading.Timer _watchdog;
+
     public bool IsReady { get; private set; }
     public bool IsActive => _active;
 
@@ -94,7 +106,20 @@ internal sealed class VoiceRecognizer : IDisposable
         _modelDir = modelDir;
         _deviceNumber = MicSelector.ResolveByName(AgentConfig.Get("mic"), out string resolved);
         MicName = resolved;
+        _watchdog = new System.Threading.Timer(_ => CheckWatchdog(), null, 600, 400);
         Log($"本机录音设备: [{_deviceNumber}] {resolved}");
+    }
+
+    /// <summary>手机那头没声了就收麦。本机麦克风不走这条（驱动回调没有包的概念）。</summary>
+    private void CheckWatchdog()
+    {
+        if (_disposed || !_active || !_remote) return;
+
+        long idle = Environment.TickCount64 - Volatile.Read(ref _lastAudioAt);
+        if (idle < 1500) return;
+
+        Log($"手机音频中断 {idle}ms，自动收麦");
+        Stop();
     }
 
     private static void Log(string message)
@@ -169,6 +194,24 @@ internal sealed class VoiceRecognizer : IDisposable
                 EngineName = $"sherpa-onnx SenseVoice · 加载 {sw.ElapsedMilliseconds}ms";
 
                 Log($"模型加载完成 {sw.ElapsedMilliseconds}ms, 目录={_modelDir}");
+
+                // 紧接着跑一次「空解码」。
+                // ONNX Runtime 的算子是在第一次 Decode 时才真正建起来的，
+                // 实测第一次要 377ms，第二次同样长度只要 160ms。
+                // 不预热的话，用户的第一句话永远比后面慢一倍——而他只会觉得「这功能很慢」。
+                var warm = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    using var s = rec.CreateStream();
+                    s.AcceptWaveform(16000, new float[16000]); // 1 秒静音
+                    rec.Decode(s);
+                    _ = s.Result.Text;
+                    Log($"预热解码 {warm.ElapsedMilliseconds}ms");
+                }
+                catch (Exception ex)
+                {
+                    Log("预热失败（不影响使用）: " + ex.Message);
+                }
             }
             catch (Exception ex)
             {
@@ -235,6 +278,7 @@ internal sealed class VoiceRecognizer : IDisposable
         }
 
         _remote = remote;
+        Volatile.Write(ref _lastAudioAt, Environment.TickCount64);
 
         lock (_stateLock)
         {
@@ -273,6 +317,7 @@ internal sealed class VoiceRecognizer : IDisposable
     public void FeedRemote(byte[] pcm)
     {
         if (!_active || !_remote) return;
+        Volatile.Write(ref _lastAudioAt, Environment.TickCount64);
         ProcessPcm(pcm, pcm.Length);
     }
 
@@ -311,8 +356,14 @@ internal sealed class VoiceRecognizer : IDisposable
                     if (abs > _peak) _peak = abs;
                 }
 
-                _samples += count;
-                _pcm.AddRange(samples);
+                // 最多攒 30 秒。SenseVoice 对超长音频会开始掉准确率，
+                // 而解码耗时是线性的（RTF≈0.1），30 秒要等 3 秒，再长就没法用了。
+                const int maxSamples = 16000 * 30;
+                if (_pcm.Count < maxSamples)
+                {
+                    _samples += count;
+                    _pcm.AddRange(samples);
+                }
 
                 // 真实电平驱动音波浮窗，别用随机数糊弄
                 double rms = Math.Sqrt(sumSquares / (double)count);
@@ -373,13 +424,59 @@ internal sealed class VoiceRecognizer : IDisposable
 
         double seconds = samples / 16000.0;
 
-        // 解码放到线程池：一句 10 秒的音频要 1–2 秒，
-        // 在 TCP 接收线程上同步跑会把松手后的输入事件全堵在 socket 缓冲里。
+        // 解码放到独立线程，不用线程池：线程池的线程数受 CPU 核数限制，
+        // 采集+编码正在吃满核的时候，Task.Run 可能要排几百毫秒才轮上，
+        // 而这段时间正是用户盯着「正在识别…」的时候。
         int mySession = Interlocked.Increment(ref _session);
 
         _overlay?.SetState("正在识别…", $"{seconds:F1} 秒");
 
-        Task.Run(() => FinishDecode(mySession, audio, peak, samples, seconds, remote, source));
+        var decodeThread = new System.Threading.Thread(
+            () => FinishDecode(mySession, audio, peak, samples, seconds, remote, source))
+        {
+            IsBackground = true,
+            Name = "minict-voice-decode",
+            Priority = ThreadPriority.AboveNormal
+        };
+        decodeThread.Start();
+    }
+
+    /// <summary>
+    /// 剪掉首尾的纯静音，两头各留 150ms 余量。
+    ///
+    /// 用「整段峰值的一个比例」当门限，而不是固定值：手机麦克风增益差别很大，
+    /// 固定门限在录音偏小的机器上会把整句话剪掉。整段都很轻（峰值本来就很低）时原样返回。
+    /// </summary>
+    private static float[] TrimSilence(float[] audio)
+    {
+        if (audio.Length < 16000) return audio;
+
+        int peak = 0;
+        foreach (var s in audio)
+        {
+            int v = (int)(Math.Abs(s) * 32768);
+            if (v > peak) peak = v;
+        }
+
+        // 峰值不到 0.3%（≈100）就当作没说话，交给上层报「没有声音」
+        if (peak < 100) return audio;
+
+        int threshold = Math.Max(80, peak / 12);
+
+        int first = 0, last = audio.Length - 1;
+        while (first < last && Math.Abs(audio[first]) * 32768 < threshold) first++;
+        while (last > first && Math.Abs(audio[last]) * 32768 < threshold) last--;
+
+        const int pad = 16000 * 150 / 1000;
+        first = Math.Max(0, first - pad);
+        last = Math.Min(audio.Length - 1, last + pad);
+
+        int len = last - first + 1;
+        if (len >= audio.Length) return audio;
+
+        var result = new float[len];
+        Array.Copy(audio, first, result, 0, len);
+        return result;
     }
 
     /// <summary>整段解码 + 结果分类。跑在线程池上，不占接收线程。</summary>
@@ -397,15 +494,23 @@ internal sealed class VoiceRecognizer : IDisposable
 
             if (rec is not null)
             {
+                // 掐掉首尾静音再解码。手机麦克风从按下到开口、说完到松手，
+                // 两头各有一两百毫秒纯静音；SenseVoice 是按帧算的，
+                // 少 0.5 秒就少 15% 的时间，识别结果一模一样。
+                var trimmed = TrimSilence(audio);
+
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     using var stream = rec.CreateStream();
-                    stream.AcceptWaveform(16000, audio);
+                    stream.AcceptWaveform(16000, trimmed);
                     rec.Decode(stream);
                     text = (stream.Result.Text ?? "").Trim();
                     sw.Stop();
-                    Log($"解码 {sw.ElapsedMilliseconds}ms / {seconds:F2}s 音频");
+                    Log($"解码 {sw.ElapsedMilliseconds}ms / {seconds:F2}s 音频" +
+                        (trimmed.Length < audio.Length
+                            ? $"（掐静音后 {trimmed.Length / 16000.0:F2}s）"
+                            : ""));
                 }
                 catch (Exception ex)
                 {
@@ -523,6 +628,7 @@ internal sealed class VoiceRecognizer : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        try { _watchdog.Dispose(); } catch { }
 
         // 让在途的解码结果作废，别往已经关掉的窗口里粘字
         Interlocked.Increment(ref _session);

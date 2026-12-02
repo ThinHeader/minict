@@ -4,6 +4,67 @@ using System.Runtime.InteropServices;
 namespace MinictAgent;
 
 /// <summary>
+/// 记住哪些键还按着，好在断线时一次性松开。
+///
+/// 为什么需要它：手机端在锁屏、切后台、Wi-Fi 瞬断、甚至只是被系统打断时，
+/// 都可能来不及发 UP。电脑那头就成了「Ctrl 一直按着」或者「鼠标左键按着不放」，
+/// 用户的所有操作都变得诡异，而且看起来像是被控端坏了。
+///
+/// 这类状态不能靠协议保证，只能在这一端兜底。
+/// </summary>
+internal static class InputState
+{
+    private static readonly object Lock = new();
+    private static readonly HashSet<ushort> Keys = new();
+    private static readonly HashSet<byte> Buttons = new();
+
+    public static void SetKey(ushort vk, bool down)
+    {
+        lock (Lock)
+        {
+            if (down) Keys.Add(vk);
+            else Keys.Remove(vk);
+        }
+    }
+
+    public static void SetButton(byte button, bool down)
+    {
+        lock (Lock)
+        {
+            if (down) Buttons.Add(button);
+            else Buttons.Remove(button);
+        }
+    }
+
+    /// <summary>松开所有还按着的键和鼠标键。可重复调用。</summary>
+    public static void ReleaseAll()
+    {
+        ushort[] keys;
+        byte[] buttons;
+
+        lock (Lock)
+        {
+            if (Keys.Count == 0 && Buttons.Count == 0) return;
+            keys = Keys.ToArray();
+            buttons = Buttons.ToArray();
+            Keys.Clear();
+            Buttons.Clear();
+        }
+
+        foreach (var vk in keys)
+            InputInjector.Key(vk, false);
+
+        foreach (var b in buttons)
+        {
+            // 坐标无所谓，UP 事件的位置不会造成新的点击
+            InputInjector.MouseButton(0, 0, b, false);
+        }
+
+        Debug.WriteLine($"[input] 断线释放 {keys.Length} 个键 / {buttons.Length} 个鼠标键");
+    }
+}
+
+/// <summary>
 /// 把主控端的输入注入到本机。
 /// 鼠标用 SendInput 绝对坐标，键盘用虚拟键码，文本一律走剪贴板粘贴。
 /// </summary>
@@ -188,11 +249,14 @@ internal static class InputInjector
         {
             target.BeginInvoke(new Action(() =>
             {
-                // 自己被选中时 Ctrl+V 会粘到自己的窗口里，先把窗口让出去
+                // 自己被选中时 Ctrl+V 会粘到自己的窗口里，先把窗口让出去。
+                // 原来固定 Sleep(80)，等于每句话白等 80ms —— 而实际上窗口让出
+                // 前台通常只要几毫秒。改成轮询，正常情况立刻返回，最多等 120ms。
                 if (IsOwnWindowForeground())
                 {
                     target.Hide();
-                    Thread.Sleep(80);
+                    for (int i = 0; i < 15 && IsOwnWindowForeground(); i++)
+                        Thread.Sleep(8);
                 }
 
                 string? backup = null;

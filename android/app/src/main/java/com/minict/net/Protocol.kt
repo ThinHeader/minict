@@ -102,6 +102,30 @@ fun wheelPayload(delta: Int): ByteArray {
     return p
 }
 
+/**
+ * 心跳载荷：8 字节的大端时间戳（SystemClock.elapsedRealtime）。
+ *
+ * 以前 PING 发空包、PONG 也回空包，只能证明「通」，量不出「多快」。
+ * 现在把手机的时钟原样送过去，电脑那头一个字节都不改地送回来，
+ * 相减就是一次干净的往返。用它才能分清「卡在网络」还是「卡在被控端」。
+ */
+fun pingPayload(sentAt: Long): ByteArray {
+    val p = ByteArray(8)
+    for (i in 0 until 8) {
+        p[i] = ((sentAt ushr (56 - i * 8)) and 0xFF).toByte()
+    }
+    return p
+}
+
+fun readPingPayload(p: ByteArray): Long {
+    if (p.size < 8) return 0L
+    var v = 0L
+    for (i in 0 until 8) {
+        v = (v shl 8) or (p[i].toLong() and 0xFF)
+    }
+    return v
+}
+
 fun keyPayload(vk: Int, down: Boolean): ByteArray {
     val p = ByteArray(4)
     p[0] = ((vk ushr 8) and 0xFF).toByte()

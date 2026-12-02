@@ -136,23 +136,33 @@ class PhoneMic(
         return true
     }
 
+    /**
+     * 停止采集，**立刻返回**。
+     *
+     * 之前是先 join(400) 等录音线程退出，再 release，最后才回到
+     * RemoteActivity 去发 VOICE_STOP。结果是松手到「电脑开始识别」之间
+     * 白等 100–400ms，用户完全不知道发生了什么。
+     *
+     * 现在顺序反过来：先让 read 立刻返回（stop 会让阻塞中的 read 退出），
+     * 把收尾丢到后台线程。VOICE_STOP 可以马上出门。
+     */
     fun stop() {
         if (!running) return
         running = false
 
-        // 先 join 再 stop：DO NOT 在录音线程还在 read 时 release
-        try {
-            worker?.join(400)
-        } catch (_: InterruptedException) {
-        }
+        val rec = record
+        val w = worker
+        record = null
         worker = null
 
-        record?.let {
-            try { it.stop() } catch (_: Exception) { }
-            try { it.release() } catch (_: Exception) { }
-        }
-        record = null
+        // AudioRecord.stop() 是唯一能让阻塞在 read() 里的线程返回的官方手段，
+        // 但它必须在 read 线程之外调用，而且要等线程真的退出才能 release。
+        try { rec?.stop() } catch (_: Exception) { }
 
-        Log.i(TAG, "stopped")
+        thread(name = "minict-mic-stop") {
+            try { w?.join(300) } catch (_: InterruptedException) { }
+            try { rec?.release() } catch (_: Exception) { }
+            Log.i(TAG, "stopped")
+        }
     }
 }

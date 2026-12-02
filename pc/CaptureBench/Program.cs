@@ -36,6 +36,7 @@ internal static class Program
         if (args.Contains("pump")) { BenchPump(); return; }
         if (args.Contains("count")) { CountDup(); return; }
         if (args.Contains("dc")) { BenchDc(); return; }
+        if (args.Contains("sleep")) { BenchSleep(); return; }
         BenchDxgiReadback();
         BenchDxgiFull();
         BenchGdi(srcW, srcH, dstW, dstH);
@@ -273,49 +274,72 @@ internal static class Program
         Console.WriteLine();
     }
 
-    /// <summary>真的跑一遍线上那套采集泵，看稳态帧率和自动档位。</summary>
+    /// <summary>
+    /// 真的跑一遍线上那套采集泵，分两段看：静止节拍 和 交互态（有人触屏）节拍。
+    /// 交互态每 16ms 敲一次 Kick，模拟 60Hz 的触摸移动。
+    /// </summary>
     private static void BenchPump()
     {
         using var source = new ScreenSource(new ScreenSourceOptions());
         using var pump = new FramePump(source);
         var sink = new CountingSink();
         pump.AddSink(sink);
-
         pump.Start();
-        Thread.Sleep(200);
-        Console.WriteLine("P  真实采集泵（3 秒）   mode=" + source.CaptureMode +
-                          "  note=" + (source.CaptureNote ?? "-"));
-        for (int i = 0; i < 6; i++)
+
+        Thread.Sleep(300);
+        Console.WriteLine("P  " + source.CaptureMode + "  " + (source.CaptureNote ?? "-"));
+
+        Console.WriteLine("   静止 2 秒（目标 30fps）");
+        for (int i = 0; i < 4; i++)
         {
             Thread.Sleep(500);
-            Console.WriteLine($"   t={0.5 * (i + 1),4:F1}s  {source.LevelText}   实测 {pump.MeasuredFps,5:F1} fps   每帧 {pump.LastFrameBytes / 1024,4} KB   单帧 {source.LastFrameCostMs}ms");
-            var note = source.CaptureNote;
-            if (note is not null) Console.WriteLine("        note: " + note.Replace("\n", " ").Trim());
+            Console.WriteLine($"     t={0.5 * (i + 1),4:F1}s  {pump.MeasuredFps,5:F1} fps  单帧 {source.LastFrameCostMs}ms  循环 {pump.LastLoopMs}ms");
         }
-        Console.WriteLine($"   共发出 {sink.Count} 帧");
+
+        Console.WriteLine("   交互 2 秒（每 16ms 一次 Kick）");
+        var kicker = new Thread(() =>
+        {
+            var until = Environment.TickCount64 + 2000;
+            while (Environment.TickCount64 < until)
+            {
+                pump.Kick();
+                Thread.Sleep(16);
+            }
+        }) { IsBackground = true };
+        kicker.Start();
+        for (int i = 0; i < 4; i++)
+        {
+            Thread.Sleep(500);
+            Console.WriteLine($"     t={0.5 * (i + 1),4:F1}s  {pump.MeasuredFps,5:F1} fps  单帧 {source.LastFrameCostMs}ms  循环 {pump.LastLoopMs}ms");
+        }
+        kicker.Join();
+
+        Console.WriteLine($"   共发出 {sink.Count} 帧，{source.LevelText}");
         Console.WriteLine();
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
-    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetDesktopWindow();
-    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDc);
-    [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint rop);
-
-    /// <summary>GDI 兜底到底慢在哪：连续 16 次原生 BitBlt，看是不是被刷新周期卡住。</summary>
-    private static void BenchDc()
+    /// <summary>
+    /// 验证「Sleep 精度把 30fps 打成 22fps」这个判断：
+    /// 同一个 13ms 的等待，在默认时钟精度和 timeBeginPeriod(1) 下差多少。
+    /// </summary>
+    private static void BenchSleep()
     {
-        var b = Screen.PrimaryScreen!.Bounds;
-        using var cap = new DesktopCapture();
-        cap.Grab(b.Width, b.Height, b.Width, b.Height, out _);
-
-        var samples = new List<string>();
-        for (int i = 0; i < 16; i++)
+        foreach (var precise in new[] { false, true })
         {
-            var sw = Stopwatch.StartNew();
-            cap.Grab(b.Width, b.Height, b.Width, b.Height, out _);
-            samples.Add(sw.Elapsed.TotalMilliseconds.ToString("F0"));
+            if (precise) TimerResolution.Acquire();
+            else TimerResolution.Release();
+
+            var samples = new List<double>();
+            for (int i = 0; i < 12; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                Thread.Sleep(13);
+                samples.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            samples.Sort();
+            Console.WriteLine($"{(precise ? "1ms 精度" : "默认精度"),-10} Sleep(13) 实测 p50 {samples[samples.Count / 2],5:F1}ms  min {samples[0],5:F1}  max {samples[^1],5:F1}");
         }
-        Console.WriteLine("原生 BitBlt 连续 16 次（ms）：" + string.Join(" ", samples));
+        TimerResolution.Release();
         Console.WriteLine();
     }
 
@@ -354,6 +378,24 @@ internal static class Program
         }
         Console.WriteLine($"可开 {keep.Count} 路");
         foreach (var c in keep) c.Dispose();
+    }
+
+    /// <summary>GDI 兜底到底慢在哪：连续 16 次原生 BitBlt，看是不是被刷新周期卡住。</summary>
+    private static void BenchDc()
+    {
+        var b = Screen.PrimaryScreen!.Bounds;
+        using var cap = new DesktopCapture();
+        cap.Grab(b.Width, b.Height, b.Width, b.Height, out _);
+
+        var samples = new List<string>();
+        for (int i = 0; i < 16; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            cap.Grab(b.Width, b.Height, b.Width, b.Height, out _);
+            samples.Add(sw.Elapsed.TotalMilliseconds.ToString("F0"));
+        }
+        Console.WriteLine("原生 BitBlt 连续 16 次（ms）：" + string.Join(" ", samples));
+        Console.WriteLine();
     }
 
     private sealed class CountingSink : IFrameSink

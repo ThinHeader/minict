@@ -356,11 +356,26 @@ internal sealed class FramePump : IDisposable
     private readonly ScreenSource _source;
     private readonly List<IFrameSink> _sinks = new();
     private readonly object _sinkLock = new();
+
+    /// <summary>
+    /// 采集线程的节拍器。
+    ///
+    /// 不能再用 Thread.Sleep 定节拍：Windows 的 Sleep 精度是 15.6ms 的整数倍，
+    /// 想睡 13ms 实际会睡 31ms。实测下来 20ms 的采集 + 13ms 的 sleep 变成了 45ms 一帧，
+    /// 22fps —— 而那 13ms 的「睡眠」根本没在干活，纯属白等。
+    /// </summary>
+    private readonly AutoResetEvent _wake = new(false);
+
     private Thread? _thread;
     private volatile bool _running;
     private int _healthySeconds;
     private int _badSeconds;
     private long _lastLoopMs;
+
+    /// <summary>交互窗口：这段时间内不限速，桌面一变就立刻出帧。</summary>
+    private long _hotUntil;
+
+    private bool _preciseTimer;
 
     public double MeasuredFps { get; private set; }
     public long LastFrameBytes { get; private set; }
@@ -368,9 +383,40 @@ internal sealed class FramePump : IDisposable
     /// <summary>一次完整循环的耗时：采集 + 编码 + 写 socket。</summary>
     public long LastLoopMs => _lastLoopMs;
 
+    /// <summary>当前是不是处在「有人在操作」的高响应状态。</summary>
+    public bool IsHot => Environment.TickCount64 < Volatile.Read(ref _hotUntil);
+
     public FramePump(ScreenSource source) => _source = source;
 
     public ScreenSource Source => _source;
+
+    /// <summary>
+    /// 有输入进来了：立刻唤醒采集，并且接下来 400ms 内按桌面刷新率出帧。
+    ///
+    /// 这是「点了马上有反应」和「拖窗口跟手」的关键。原来采集是固定 30fps 节拍，
+    /// 用户点一下之后桌面变了，但采集线程可能正卡在 sleep 里，最坏要等一整拍（33ms）
+    /// 才开始抓，再加上编码 20ms，手指抬起来到看见结果已经是一百多毫秒。
+    /// </summary>
+    public void Kick()
+    {
+        Volatile.Write(ref _hotUntil, Environment.TickCount64 + 400);
+        _wake.Set();
+    }
+
+    /// <summary>
+    /// 外部（Session）报上来的「写一帧花了多久」。
+    ///
+    /// 采集和编码再快，只要写不出去，用户看到的还是滞后的画面。
+    /// 之前降档判据只算采集+编码，因为 PostFrame 是异步的，写 socket 的耗时
+    /// 根本传不回来 —— 网络一堵，档位纹丝不动，延迟一路涨上去。
+    /// </summary>
+    public void ReportSendCost(long ms)
+    {
+        if (ms > Interlocked.Read(ref _sendCostMs))
+            Interlocked.Exchange(ref _sendCostMs, ms);
+    }
+
+    private long _sendCostMs;
 
     public void AddSink(IFrameSink sink)
     {
@@ -402,7 +448,6 @@ internal sealed class FramePump : IDisposable
 
     private void Loop()
     {
-        var frameTimer = Stopwatch.StartNew();
         var rateTimer = Stopwatch.StartNew();
         int frames = 0;
 
@@ -410,13 +455,26 @@ internal sealed class FramePump : IDisposable
         {
             if (SinkCount == 0)
             {
-                Thread.Sleep(200);
+                if (_preciseTimer)
+                {
+                    TimerResolution.Release();
+                    _preciseTimer = false;
+                }
+                _wake.WaitOne(200);
                 rateTimer.Restart();
                 frames = 0;
                 continue;
             }
 
-            int budgetMs = 1000 / Math.Max(1, _source.TargetFps);
+            // 有主控端连着才提精度：没人看的时候没必要让整机时钟跑在 1ms
+            if (!_preciseTimer)
+            {
+                TimerResolution.Acquire();
+                _preciseTimer = true;
+            }
+
+            bool hot = IsHot;
+            int budgetMs = hot ? 0 : 1000 / Math.Max(1, _source.TargetFps);
 
             var sw = Stopwatch.StartNew();
             bool produced = false;
@@ -448,44 +506,96 @@ internal sealed class FramePump : IDisposable
                 // 两个原因：
                 //   1. DXGI 在静止桌面上一帧都不给，fps 天然是 0，用 fps 判会误降档；
                 //   2. fps 低有两种可能——采不过来，或者根本没变化，两者要区别对待。
-                double budget = Math.Max(1, budgetMs);
-                double cost = Math.Max(_source.LastFrameCostMs, _lastLoopMs);
+                //
+                // 交互窗口里不判档：那时候的 budget 是 0，按它算必然「超预算」，
+                // 一操作就掉画质，松手又升回来，来回抖。
+                if (!hot)
+                {
+                    double budget = Math.Max(1, budgetMs);
+                    double cost = Math.Max(_source.LastFrameCostMs, _lastLoopMs);
+                    cost = Math.Max(cost, Interlocked.Exchange(ref _sendCostMs, 0));
 
-                if (produced && cost > budget * 1.15)
-                {
-                    _healthySeconds = 0;
-                    if (++_badSeconds >= 2)
-                    {
-                        _badSeconds = 0;
-                        _source.Downgrade();
-                    }
-                }
-                else if (produced && cost < budget * 0.55)
-                {
-                    _badSeconds = 0;
-                    if (++_healthySeconds >= 6)
+                    if (produced && cost > budget * 1.15)
                     {
                         _healthySeconds = 0;
-                        _source.Upgrade();
+                        if (++_badSeconds >= 2)
+                        {
+                            _badSeconds = 0;
+                            _source.Downgrade();
+                        }
                     }
-                }
-                else
-                {
-                    _healthySeconds = 0;
-                    _badSeconds = 0;
+                    else if (produced && cost < budget * 0.55)
+                    {
+                        _badSeconds = 0;
+                        if (++_healthySeconds >= 6)
+                        {
+                            _healthySeconds = 0;
+                            _source.Upgrade();
+                        }
+                    }
+                    else
+                    {
+                        _healthySeconds = 0;
+                        _badSeconds = 0;
+                    }
                 }
             }
 
-            int sleep = budgetMs - (int)sw.ElapsedMilliseconds;
-            if (sleep > 1)
-                Thread.Sleep(sleep);
+            // 交互态只睡 1ms 让出 CPU（DXGI 自己会阻塞等新帧，GDI 靠这个 1ms 限速，
+            // 否则 GDI 路径会变成不睡的死循环，把一个核吃满）。
+            int sleep = hot ? 1 : budgetMs - (int)elapsedMs;
+            if (sleep > 0)
+                _wake.WaitOne(sleep);
         }
     }
 
     public void Dispose()
     {
         _running = false;
+        _wake.Set();
         try { _thread?.Join(1000); } catch { }
+        TimerResolution.Release();
         _source.Dispose();
+    }
+}
+
+/// <summary>
+/// 系统定时器精度。
+///
+/// Windows 默认的时钟中断是 15.6ms，`Thread.Sleep(1)` / `WaitHandle.WaitOne(1)`
+/// 实际会睡 15.6ms，`WaitOne(13)` 也是 15.6ms 起。远控这种「每帧差几毫秒都能感觉到」
+/// 的场景里，这个粒度直接把 30fps 打成 22fps。
+///
+/// `timeBeginPeriod(1)` 把时钟中断提到 1ms，代价是空闲时更费电，所以只在
+/// 有主控端连着、真在采集的时候打开，断开就还原。
+/// </summary>
+internal static class TimerResolution
+{
+    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint period);
+
+    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint TimeEndPeriod(uint period);
+
+    private static readonly object Lock = new();
+    private static int _count;
+
+    public static void Acquire()
+    {
+        lock (Lock)
+        {
+            if (_count++ > 0) return;
+            try { TimeBeginPeriod(1); } catch { }
+        }
+    }
+
+    public static void Release()
+    {
+        lock (Lock)
+        {
+            if (_count == 0) return;
+            if (--_count > 0) return;
+            try { TimeEndPeriod(1); } catch { }
+        }
     }
 }

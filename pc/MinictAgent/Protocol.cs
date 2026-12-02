@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Text;
@@ -48,15 +49,27 @@ internal static class FrameCodec
         if (payload.Length > MaxPayload)
             throw new InvalidOperationException("payload too large: " + payload.Length);
 
-        Span<byte> header = stackalloc byte[HeaderSize];
-        header[0] = (byte)'M';
-        header[1] = (byte)'C';
-        header[2] = type;
-        BinaryPrimitives.WriteInt32BigEndian(header[3..], payload.Length);
+        int total = HeaderSize + payload.Length;
 
-        stream.Write(header);
-        if (payload.Length > 0)
-            stream.Write(payload);
+        // 帧头和数据必须一次写出去。
+        // NoDelay 打开以后，两次 Write 就是两个独立的 TCP 段：对端先收到 7 字节帧头，
+        // 再等下一段数据，中间多一次唤醒和调度；Wi-Fi 上还可能被合并/延迟，
+        // 表现出来就是「每帧莫名其妙多几毫秒」。
+        var buffer = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            buffer[0] = (byte)'M';
+            buffer[1] = (byte)'C';
+            buffer[2] = type;
+            BinaryPrimitives.WriteInt32BigEndian(buffer.AsSpan(3), payload.Length);
+            payload.CopyTo(buffer.AsSpan(HeaderSize));
+
+            stream.Write(buffer, 0, total);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public static void WriteJson(Stream stream, byte type, string json)
@@ -109,8 +122,20 @@ internal static class FrameCodec
         try
         {
             socket.NoDelay = true;
-            socket.ReceiveBufferSize = 1 << 20;
-            socket.SendBufferSize = 1 << 20;
+
+            // 发送缓冲**不能**开大。
+            //
+            // 原来是 1MB，看着很「高性能」，实际是延迟的头号来源：一帧 224KB，
+            // 1MB 意味着系统会先把四帧塞进内核缓冲就告诉应用「写完了」，
+            // 手机那头即使已经跟不上，发送方也会继续囤——画面永远落后四帧（200ms），
+            // 而且用户看到的是「点了要等一下才动」，却完全查不出原因。
+            //
+            // 128KB 大约半帧多一点：写会真正阻塞到对端消费，拥塞能立刻反馈回来，
+            // 由降档逻辑去降质量。上限被压住，延迟就不会越用越大。
+            socket.SendBufferSize = 128 * 1024;
+
+            // 接收方向相反，开大一点有益：手机端发上来的都是小包，不会造成延迟
+            socket.ReceiveBufferSize = 256 * 1024;
         }
         catch
         {

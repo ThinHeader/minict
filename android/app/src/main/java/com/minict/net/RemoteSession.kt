@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.io.OutputStream
@@ -43,6 +44,9 @@ class RemoteSession(
         fun onVoiceFinal(text: String) {}
         fun onVoiceError(message: String) {}
 
+        /** 一次心跳往返的毫秒数。用来区分「卡在网络」还是「卡在被控端」。 */
+        fun onLatency(millis: Int) {}
+
         /** 电脑回了窗口清单。[windows] 为空表示那边枚举不出来，不是连接问题。 */
         fun onWindowList(windows: List<WindowItem>) {}
     }
@@ -54,7 +58,7 @@ class RemoteSession(
         val encoder: String
     )
 
-    private data class OutFrame(val type: Int, val payload: ByteArray)
+    private data class OutFrame(val type: Int, val payload: ByteArray, val droppable: Boolean = false)
 
     private var socket: Socket? = null
     private var output: OutputStream? = null
@@ -191,6 +195,13 @@ class RemoteSession(
                     val windows = decodeWindowList(frame.payload)
                     main.post { listener.onWindowList(windows) }
                 }
+                MsgType.PONG -> {
+                    val sentAt = readPingPayload(frame.payload)
+                    if (sentAt > 0) {
+                        val rtt = (SystemClock.elapsedRealtime() - sentAt).toInt()
+                        main.post { listener.onLatency(rtt) }
+                    }
+                }
             }
         }
 
@@ -272,10 +283,17 @@ class RemoteSession(
     /** 任何线程都可以调，这里只入队，真正写 socket 的永远只有写线程。 */
     private fun send(type: Int, payload: ByteArray) {
         if (!running) return
+
+        // 只有「丢了也不影响正确性」的包才允许被丢弃：
+        // 鼠标移动（下一个移动事件就覆盖了）和麦克风音频（少一帧不影响识别）。
+        // 按下/抬起/按键/文字/VOICE_STOP 一律不能丢 —— 丢了就是「松手了电脑还按着」。
+        val droppable = (type == MsgType.MOUSE && payload.size >= 5 && payload[4] == 0.toByte()) ||
+                type == MsgType.VOICE_AUDIO
+
         synchronized(outLock) {
             // 移动事件可以合并：手指滑动一秒能产生上百条，全发出去只会把队列堵死，
-            // 而远端真正需要的只是最后一个位置。点击/按键必须保留，它们带坐标。
-            if (type == MsgType.MOUSE && payload.size >= 5 && payload[4] == 0.toByte()) {
+            // 而远端真正需要的只是最后一个位置。
+            if (droppable && type == MsgType.MOUSE) {
                 val last = outQueue.lastOrNull()
                 if (last != null && last.type == MsgType.MOUSE &&
                     last.payload.size >= 5 && last.payload[4] == 0.toByte()
@@ -283,15 +301,13 @@ class RemoteSession(
                     outQueue.removeLast()
                 }
             }
+
             while (outQueue.size >= MAX_QUEUE) {
-                // 溢出时优先丢移动事件，保住点击、文字和语音结束信号：
-                // 丢掉 VOICE_STOP 会让电脑那头麦克风一直开着。
-                val idx = outQueue.indexOfFirst {
-                    it.type == MsgType.MOUSE && it.payload.size >= 5 && it.payload[4] == 0.toByte()
-                }
-                if (idx >= 0) outQueue.removeAt(idx) else outQueue.removeFirst()
+                val idx = outQueue.indexOfFirst { it.droppable }
+                if (idx < 0) break // 全是不能丢的，让它涨，溢出的风险比丢按键小
+                outQueue.removeAt(idx)
             }
-            outQueue.addLast(OutFrame(type, payload))
+            outQueue.addLast(OutFrame(type, payload, droppable))
             outLock.notifyAll()
         }
     }
@@ -359,7 +375,7 @@ class RemoteSession(
 
     fun sendVoiceStop() = send(MsgType.VOICE_STOP, ByteArray(0))
 
-    fun sendPing() = send(MsgType.PING, ByteArray(0))
+    fun sendPing() = send(MsgType.PING, pingPayload(SystemClock.elapsedRealtime()))
 
     fun close(reason: String = "已断开") {
         if (!running) return

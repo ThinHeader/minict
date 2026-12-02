@@ -47,6 +47,7 @@ class ScreenView @JvmOverloads constructor(
     private var multiTouch = false
     private var wheelAccum = 0f
     private var pendingRightClick = false
+    private var longPressFired = false
 
     private val touchSlop = (8 * resources.displayMetrics.density).toInt()
 
@@ -135,10 +136,14 @@ class ScreenView @JvmOverloads constructor(
     private val longPressRunnable = Runnable {
         if (!moved && !multiTouch) {
             val point = mapPoint(downX, downY) ?: return@Runnable
-            pendingRightClick = true
+            // 标记「这一下已经用掉了」，抬手时不能再补一次左键。
+            // 原来这里是 pendingRightClick = true 然后立刻 false，
+            // 于是长按出右键菜单后手指一抬，又补了一个左键点击，
+            // 正好点在刚弹出来的菜单第一项上 —— 用户看到的是
+            // 「我什么都没点，它自己执行了一个命令」。
+            longPressFired = true
             inputListener?.onMouse(point[0], point[1], 1, 1)
             inputListener?.onMouse(point[0], point[1], 2, 1)
-            pendingRightClick = false
         }
     }
 
@@ -214,6 +219,7 @@ class ScreenView @JvmOverloads constructor(
                 moved = false
                 multiTouch = false
                 wheelAccum = 0f
+                longPressFired = false
                 showCursor(event.x, event.y)
 
                 // 按下就先把光标移过去。等到抬起才移动的话，第一次点击会落在
@@ -265,7 +271,11 @@ class ScreenView @JvmOverloads constructor(
                 removeCallbacks(longPressRunnable)
                 moveCursor(event.x, event.y)
                 hideCursorSoon()
-                if (!moved && !multiTouch) {
+
+                if (longPressFired) {
+                    // 长按已经发过右键了，抬手什么都不发
+                    longPressFired = false
+                } else if (!moved && !multiTouch) {
                     mapPoint(event.x, event.y)?.let {
                         val button = if (pendingRightClick) 1 else 0
                         inputListener?.onMouse(it[0], it[1], 1, button)
@@ -279,6 +289,7 @@ class ScreenView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
                 pendingRightClick = false
+                longPressFired = false
                 hideCursorSoon()
                 return true
             }

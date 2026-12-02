@@ -24,10 +24,19 @@ internal sealed class Session : IFrameSink
     private volatile bool _running;
 
     /// <summary>
-    /// 发送线程推视频帧、接收线程回 PONG，两个线程会同时写同一条流。
-    /// 不加锁的话帧头和数据会交错，主控端直接解析成 bad magic 断线。
+    /// 控制消息队列（PONG / 状态 / 语音结果 / 窗口清单）。
+    ///
+    /// 以前是「谁要发谁拿 _writeLock 直接写 socket」。看着简单，实际有个要命的
+    /// 耦合：发送线程写一帧 224KB 时持着这把锁，手机那头接收窗口一满，写就阻塞，
+    /// 接收线程回 PONG 也跟着卡住 —— 而接收线程同时还在处理触摸事件。
+    /// 于是每 3 秒一次心跳就可能让鼠标卡一下，之后一堆积压的事件再集中爆发。
+    ///
+    /// 现在所有出站数据都只进队列，唯一写 socket 的是发送线程，谁都不会被写阻塞。
     /// </summary>
-    private readonly object _writeLock = new();
+    private readonly Queue<(byte Type, byte[] Payload)> _outbox = new();
+
+    /// <summary>队列里或发送线程手上有没有东西，用它叫醒发送线程。</summary>
+    private readonly AutoResetEvent _wake = new(false);
 
     public string Remote { get; }
     public string DeviceName { get; private set; } = "unknown";
@@ -56,19 +65,48 @@ internal sealed class Session : IFrameSink
         _recvThread.Start();
     }
 
-    public void PostFrame(byte[] jpeg) => Interlocked.Exchange(ref _pendingFrame, jpeg);
+    public void PostFrame(byte[] jpeg)
+    {
+        // 只保留最新一帧。上一帧还没发出去就被替换掉是正常的：
+        // 远控要的是「最新那一刻」，中间帧没有价值，排队只会越用越滞后。
+        Interlocked.Exchange(ref _pendingFrame, jpeg);
+        _wake.Set();
+    }
 
-    /// <summary>所有出站帧的唯一出口。</summary>
+    /// <summary>
+    /// 所有出站数据的唯一入口。只入队，绝不碰 socket —— 任何线程都可以随手调，
+    /// 包括接收线程（回 PONG）和线程池（语音识别结果）。
+    /// </summary>
     public void Send(byte type, ReadOnlySpan<byte> payload)
     {
-        lock (_writeLock)
+        if (!_running) return;
+
+        lock (_outbox)
         {
-            FrameCodec.Write(_stream, type, payload);
-            _stream.Flush();
+            // 状态包只留最后一个：网络堵的时候积压 20 个 fps 数字毫无意义
+            if (type == MsgType.Stats && _outbox.Count > 0 && _outbox.Last().Type == MsgType.Stats)
+            {
+                var arr = _outbox.ToArray();
+                _outbox.Clear();
+                foreach (var item in arr)
+                    if (item.Type != MsgType.Stats) _outbox.Enqueue(item);
+            }
+            _outbox.Enqueue((type, payload.ToArray()));
         }
+
+        _wake.Set();
     }
 
     public void SendText(byte type, string text) => Send(type, Encoding.UTF8.GetBytes(text));
+
+    /// <summary>
+    /// 直接写、不进队列。**只允许握手阶段用**：那时候写线程还没起来，
+    /// 而且调用方就是 accept 线程本身，不存在并发。
+    /// 走普通 Send 的话会被入队，而写线程要 Start() 之后才存在，
+    /// 于是 HELLO_ACK 永远发不出去——手机端握手直接失败。
+    /// </summary>
+    public void SendTextDirect(byte type, string text)
+        => FrameCodec.Write(_stream, type, Encoding.UTF8.GetBytes(text));
 
     private void SendLoop()
     {
@@ -77,14 +115,32 @@ internal sealed class Session : IFrameSink
         {
             while (_running)
             {
+                // 先把控制消息全部清掉再发帧：一帧 224KB 要写 20ms 以上，
+                // 让 PONG 排在它后面就是白白多几十毫秒往返。
+                bool wrote = false;
+                while (_running)
+                {
+                    (byte Type, byte[] Payload) item;
+                    lock (_outbox)
+                    {
+                        if (_outbox.Count == 0) break;
+                        item = _outbox.Dequeue();
+                    }
+                    FrameCodec.Write(_stream, item.Type, item.Payload);
+                    wrote = true;
+                }
+
                 var frame = Interlocked.Exchange(ref _pendingFrame, null);
                 if (frame is not null)
                 {
-                    Send(MsgType.Video, frame);
-                }
-                else
-                {
-                    Thread.Sleep(3);
+                    var t = Stopwatch.StartNew();
+                    FrameCodec.Write(_stream, MsgType.Video, frame);
+                    t.Stop();
+
+                    // 把「写一帧花了多久」回报给降档器。这是唯一能反映
+                    // 「手机那头跟不跟得上、Wi-Fi 有没有堵」的信号。
+                    _pump.ReportSendCost(t.ElapsedMilliseconds);
+                    wrote = true;
                 }
 
                 if (statsTimer.ElapsedMilliseconds >= 2000)
@@ -93,6 +149,9 @@ internal sealed class Session : IFrameSink
                     var stats = $"{{\"fps\":{_pump.MeasuredFps:F1},\"kb\":{_pump.LastFrameBytes / 1024},\"clients\":{_pump.SinkCount},\"level\":\"{_pump.Source.LevelText}\"}}";
                     SendText(MsgType.Stats, stats);
                 }
+
+                if (!wrote)
+                    _wake.WaitOne(20);
             }
         }
         catch (Exception ex)
@@ -141,7 +200,14 @@ internal sealed class Session : IFrameSink
                 if (action == 0)
                     InputInjector.MouseMove(nx, ny);
                 else
+                {
                     InputInjector.MouseButton(nx, ny, button, action == 1);
+                    InputState.SetButton(button, action == 1);
+                }
+
+                // 输入会让桌面变，叫采集线程立刻出一帧，别等下一拍。
+                // 这是「点了马上有反应」的关键：原来的固定节拍最坏要白等 33ms。
+                _pump.Kick();
                 break;
             }
 
@@ -150,6 +216,7 @@ internal sealed class Session : IFrameSink
                 if (!_server.AllowControl) return;
                 short delta = (short)((payload[0] << 8) | payload[1]);
                 InputInjector.Wheel(delta);
+                _pump.Kick();
                 break;
             }
 
@@ -158,6 +225,8 @@ internal sealed class Session : IFrameSink
                 if (!_server.AllowControl) return;
                 ushort vk = (ushort)((payload[0] << 8) | payload[1]);
                 InputInjector.Key(vk, payload[2] != 0);
+                InputState.SetKey(vk, payload[2] != 0);
+                _pump.Kick();
                 break;
             }
 
@@ -166,6 +235,7 @@ internal sealed class Session : IFrameSink
                 if (!_server.AllowControl) return;
                 var text = Encoding.UTF8.GetString(payload);
                 InputInjector.PasteText(text);
+                _pump.Kick();
                 break;
             }
 
@@ -238,7 +308,9 @@ internal sealed class Session : IFrameSink
             }
 
             case MsgType.Ping:
-                Send(MsgType.Pong, ReadOnlySpan<byte>.Empty);
+                // 原样回显：主控端在 payload 里放了自己的时钟，拿回来就能算出一个
+                // 干净的往返时间。以前回的是空包，只能证明「通」，量不出「多快」。
+                Send(MsgType.Pong, payload);
                 break;
         }
     }
@@ -248,8 +320,14 @@ internal sealed class Session : IFrameSink
         if (!_running) return;
         _running = false;
 
+        // 断线时把还按着的键和鼠标键全部松开。
+        // 手机端在锁屏、切后台、Wi-Fi 瞬断时都可能来不及发 UP，
+        // 电脑那头就一直是「Ctrl 按着」「鼠标左键按着」，用户以为程序坏了。
+        InputState.ReleaseAll();
+
         _pump.RemoveSink(this);
         try { _client.Close(); } catch { }
+        _wake.Set();
         _server.OnSessionClosed(this);
     }
 
@@ -257,6 +335,7 @@ internal sealed class Session : IFrameSink
     {
         _running = false;
         try { _client.Close(); } catch { }
+        _wake.Set();
     }
 }
 
@@ -373,6 +452,12 @@ internal sealed class SessionServer : IDisposable
                 FrameCodec.ConfigureLowLatency(client.Client);
                 client.NoDelay = true;
 
+                // 手机那头要是彻底不收数据（息屏、Wi-Fi 挂掉但没断开），
+                // 写 socket 会一直阻塞，这条连接就成了僵尸：画面不动，
+                // 但接收线程还在等，用户以为程序卡死。给写设个上限，
+                // 超时说明流已经不可用，直接断线重连比挂着强。
+                client.SendTimeout = 5000;
+
                 var session = new Session(client, _pump, this);
 
                 // 握手：必须在一秒内发 HELLO，否则踢掉
@@ -397,11 +482,15 @@ internal sealed class SessionServer : IDisposable
                 catch { }
 
                 var ack = $"{{\"name\":{Quote(Environment.MachineName)},\"w\":{_pump.Source.SourceWidth},\"h\":{_pump.Source.SourceHeight},\"enc\":\"jpeg\",\"fps\":{_pump.Source.TargetFps}}}";
-                session.SendText(MsgType.HelloAck, ack);
+                session.SendTextDirect(MsgType.HelloAck, ack);
 
                 lock (_sessions) _sessions.Add(session);
-                _pump.AddSink(session);
+
+                // 先起收发线程，再把 session 挂到采集泵上：
+                // 反过来的话，第一帧可能在写线程存在之前就塞进 _pendingFrame，
+                // 白白占着内存，也让「谁先到」变得不确定。
                 session.Start();
+                _pump.AddSink(session);
 
                 Changed?.Invoke();
             }

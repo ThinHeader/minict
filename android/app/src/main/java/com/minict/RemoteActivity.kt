@@ -56,6 +56,11 @@ class RemoteActivity : AppCompatActivity() {
     /** 每次切换设备自增，用来丢弃旧连接迟到的回调。 */
     private var token = 0
 
+    // 面板上那一行小字由三部分组成，分开存，谁更新谁重算
+    private var lastFps = 0.0
+    private var lastKb = 0
+    private var lastRtt = -1
+
     /** 断线自动重连次数。收到画面就清零，避免连上就掉的情况无限重试。 */
     private var retry = 0
     private var finishing = false
@@ -342,9 +347,9 @@ class RemoteActivity : AppCompatActivity() {
         token++
         main.removeCallbacks(heartbeat)
         main.removeCallbacks(pillHide)
-        // 必须先收麦再断线：先断线的话手机一直在录、电脑那头也不会收到结束包
+        // 必须先收麦再断线：先断线的话手机一直在录、电脑那头也不会收到结束包。
+        // stopTalking 内部已经发过 VOICE_STOP，不要再发一次。
         stopTalking()
-        session?.sendVoiceStop()
         session?.close()
         session = null
         super.onDestroy()
@@ -358,6 +363,9 @@ class RemoteActivity : AppCompatActivity() {
 
     private fun connectTo(device: PeerDevice, isRetry: Boolean = false) {
         val myToken = ++token
+        lastFps = 0.0
+        lastKb = 0
+        lastRtt = -1
         if (!isRetry) retry = 0
         session?.close()
         session = null
@@ -387,7 +395,15 @@ class RemoteActivity : AppCompatActivity() {
 
             override fun onStats(fps: Double, kb: Int, level: String) {
                 if (myToken != token) return
-                pad.setStats(String.format(java.util.Locale.US, "%.1f fps · %d KB", fps, kb))
+                lastFps = fps
+                lastKb = kb
+                updateStatsLine()
+            }
+
+            override fun onLatency(millis: Int) {
+                if (myToken != token) return
+                lastRtt = millis
+                updateStatsLine()
             }
 
             override fun onClosed(reason: String) {
@@ -434,6 +450,28 @@ class RemoteActivity : AppCompatActivity() {
 
         session = newSession
         newSession.connect()
+    }
+
+    /**
+     * 面板状态行：帧率 · 每帧体积 · 往返延迟。
+     *
+     * 那个 ms 是最关键的一个数字，它把「卡」拆成了两种完全不同的情况：
+     *   - 十几毫秒还卡 → 问题在被控端的采集/编码，不在网络；
+     *   - 上百毫秒 → 真的在丢包/拥塞，检查 Wi-Fi。
+     * 以前只显示 fps，fps 又是两秒才刷一次的平均值，根本看不出是哪一头的问题。
+     */
+    private fun updateStatsLine() {
+        val sb = StringBuilder()
+        if (lastFps > 0) sb.append(String.format(java.util.Locale.US, "%.1f fps", lastFps))
+        if (lastKb > 0) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append(lastKb).append(" KB")
+        }
+        if (lastRtt >= 0) {
+            if (sb.isNotEmpty()) sb.append(" · ")
+            sb.append(lastRtt).append(" ms")
+        }
+        if (sb.isNotEmpty()) pad.setStats(sb.toString())
     }
 
     private fun toggleSwitchPanel() {
