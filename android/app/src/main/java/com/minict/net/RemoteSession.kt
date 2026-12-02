@@ -59,7 +59,10 @@ class RemoteSession(
         val name: String,
         val width: Int,
         val height: Int,
-        val encoder: String
+        val encoder: String,
+        /** 电脑声音的采样率/声道数。sr=0 表示那边推不了音频 */
+        val audioSr: Int = 0,
+        val audioCh: Int = 2
     )
 
     private data class OutFrame(val type: Int, val payload: ByteArray, val droppable: Boolean = false)
@@ -76,6 +79,11 @@ class RemoteSession(
     private var frameWidth = 0
     private var frameHeight = 0
     private var gotFirstIdr = false
+
+    /** 电脑声音播放器。握手报了 audio 参数才建，断线释放。 */
+    private var audio: AudioPlayer? = null
+    private var audioSr = 0
+    private var audioCh = 2
 
     private var socket: Socket? = null
     private var output: OutputStream? = null
@@ -157,11 +165,16 @@ class RemoteSession(
                 if (ack.type != MsgType.HELLO_ACK) throw IllegalStateException("握手失败")
 
                 val ackJson = JSONObject(String(ack.payload, Charsets.UTF_8))
+                val audioObj = ackJson.optJSONObject("audio")
+                audioSr = audioObj?.optInt("sr", 0) ?: 0
+                audioCh = audioObj?.optInt("ch", 2) ?: 2
                 val info = SessionInfo(
                     name = ackJson.optString("name", device.name),
                     width = ackJson.optInt("w", device.width),
                     height = ackJson.optInt("h", device.height),
-                    encoder = ackJson.optString("enc", "jpeg")
+                    encoder = ackJson.optString("enc", "jpeg"),
+                    audioSr = audioSr,
+                    audioCh = audioCh
                 )
 
                 encoderName = info.encoder
@@ -198,6 +211,14 @@ class RemoteSession(
                         // 稳态下不再产生 8MB/帧 的分配。
                         val bitmap = decode(frame.payload) ?: continue
                         submitFrame(bitmap)
+                    }
+                }
+                MsgType.AUDIO -> {
+                    // 第一包才建播放器：握手没报 audio（电脑没输出设备）的
+                    // 连接永远走不到这里，AudioTrack 也就一直不占资源
+                    if (audioSr > 0) {
+                        (audio ?: AudioPlayer(audioSr, audioCh).also { audio = it })
+                            .feed(frame.payload)
                     }
                 }
                 MsgType.STATS -> {
@@ -476,6 +497,12 @@ class RemoteSession(
             h264 = null
             videoSurface = null
             gotFirstIdr = false
+
+            // 播放器握着一条 AudioTrack 和一条线程，断线必须放掉；
+            // 重连时反正会按新握手的参数重新建
+            audio?.release()
+            audio = null
+            audioSr = 0
         }
 
         synchronized(outLock) {

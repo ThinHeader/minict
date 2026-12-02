@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -97,6 +98,17 @@ internal sealed class Session : IFrameSink
                 foreach (var item in arr)
                     if (item.Type != MsgType.Stats) _outbox.Enqueue(item);
             }
+
+            // 音频和视频不一样：滞后没有意义，宁可出声断续也别让声音晚半拍。
+            // 队列里已经攒了 4 个音频包说明写不动了，这包丢掉。
+            if (type == MsgType.Audio)
+            {
+                int audio = 0;
+                foreach (var item in _outbox)
+                    if (item.Type == MsgType.Audio) audio++;
+                if (audio >= 4) return;
+            }
+
             _outbox.Enqueue((type, payload.ToArray()));
         }
 
@@ -163,6 +175,7 @@ internal sealed class Session : IFrameSink
         catch (Exception ex)
         {
             Debug.WriteLine("[session] send loop ended: " + ex.Message);
+            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "minict-session.log"), $"{DateTime.Now:HH:mm:ss.fff} SEND LOOP: {ex}{Environment.NewLine}"); } catch { }
         }
         finally
         {
@@ -185,6 +198,7 @@ internal sealed class Session : IFrameSink
         catch (Exception ex)
         {
             Debug.WriteLine("[session] recv loop ended: " + ex.Message);
+            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "minict-session.log"), $"{DateTime.Now:HH:mm:ss.fff} RECV LOOP: {ex}{Environment.NewLine}"); } catch { }
         }
         finally
         {
@@ -355,6 +369,7 @@ internal sealed class SessionServer : IDisposable
     private readonly SessionOptions _options;
     private readonly FramePump _pump;
     private readonly List<Session> _sessions = new();
+    private readonly AudioStreamService _audio = new();
     private TcpListener? _listener;
     private Thread? _acceptThread;
     private volatile bool _running;
@@ -375,6 +390,29 @@ internal sealed class SessionServer : IDisposable
     /// <summary>手机端要一个 IDR。转给采集泵，下一帧编成关键帧。</summary>
     public void RequestKeyFrame() => _pump.Source.RequestKeyFrame();
 
+    /// <summary>
+    /// 把一块 PCM 推给所有连着的主控端。音频走每条 Session 的发送队列，
+    /// 和视频共用写线程 —— 顺序天然有保障，也不需要第二把锁。
+    /// </summary>
+    private void BroadcastAudio(byte[] chunk)
+    {
+        Session[] snapshot;
+        lock (_sessions) snapshot = _sessions.ToArray();
+        foreach (var s in snapshot)
+            s.Send(MsgType.Audio, chunk);
+    }
+
+    /// <summary>有主控端就保证音频采集在跑；一个都没有就停。</summary>
+    private void EnsureAudioStarted()
+    {
+        bool any;
+        lock (_sessions) any = _sessions.Count > 0;
+        if (any)
+            _audio.Start(BroadcastAudio);
+        else
+            _audio.Stop();
+    }
+
     public VoiceRecognizer Voice { get; }
 
     public int SessionCount
@@ -391,6 +429,9 @@ internal sealed class SessionServer : IDisposable
         // 先把 H.264 编码器建起来，握手时才能如实告诉手机端 enc=h264。
         // 失败也没关系，采集线程会继续用 JPEG，握手就报 jpeg。
         _pump.Source.PrepareEncoder();
+
+        // 音频设备也要提前探测：握手 ACK 里要报采样率和声道数，手机端按它建播放器
+        _audio.Prepare();
 
         // 现在的引擎是非流式（SenseVoice），松手才出整段文字，没有中间结果。
         // 手机端不需要改：它只是收不到 VOICE_PARTIAL 而已。
@@ -499,7 +540,10 @@ internal sealed class SessionServer : IDisposable
                 }
                 catch { }
 
-                var ack = $"{{\"name\":{Quote(Environment.MachineName)},\"w\":{_pump.Source.SourceWidth},\"h\":{_pump.Source.SourceHeight},\"enc\":\"{_pump.Source.EncoderName}\",\"fps\":{_pump.Source.TargetFps}}}";
+                var audioJson = _audio.Available
+                    ? $",\"audio\":{{\"sr\":{_audio.SampleRate},\"ch\":{_audio.Channels}}}"
+                    : "";
+                var ack = $"{{\"name\":{Quote(Environment.MachineName)},\"w\":{_pump.Source.SourceWidth},\"h\":{_pump.Source.SourceHeight},\"enc\":\"{_pump.Source.EncoderName}\",\"fps\":{_pump.Source.TargetFps}{audioJson}}}";
                 session.SendTextDirect(MsgType.HelloAck, ack);
 
                 // 新客户端第一帧必须是 IDR，否则它没有参考帧，解出来是花屏
@@ -513,11 +557,23 @@ internal sealed class SessionServer : IDisposable
                 session.Start();
                 _pump.AddSink(session);
 
+                // 第一台主控端连上来才开音频采集，最后一台走了就停：
+                // 没人听的时候让 WASAPI 白跑没有意义。
+                // 注意这要在 session.Start() 之后 —— 音频失败绝不能拖累刚握完手的连接
+                try { EnsureAudioStarted(); } catch { }
+
+                // 先起收发线程，再把 session 挂到采集泵上：
+                // 反过来的话，第一帧可能在写线程存在之前就塞进 _pendingFrame，
+                // 白白占着内存，也让「谁先到」变得不确定。
+                session.Start();
+                _pump.AddSink(session);
+
                 Changed?.Invoke();
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("[accept] " + ex.Message);
+                try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "minict-session.log"), $"{DateTime.Now:HH:mm:ss.fff} ACCEPT: {ex}{Environment.NewLine}"); } catch { }
                 try { client.Close(); } catch { }
             }
         }
@@ -536,6 +592,7 @@ internal sealed class SessionServer : IDisposable
             Voice.Stop();
         }
 
+        EnsureAudioStarted();
         Changed?.Invoke();
     }
 
@@ -543,6 +600,7 @@ internal sealed class SessionServer : IDisposable
     {
         _running = false;
         try { _listener?.Stop(); } catch { }
+        _audio.Dispose();
 
         Session[] snapshot;
         lock (_sessions) snapshot = _sessions.ToArray();

@@ -8,6 +8,10 @@ object MsgType {
     const val HELLO = 0x01
     const val HELLO_ACK = 0x02
     const val VIDEO = 0x10
+
+    /** 电脑正在播放的声音。s16le，参数看握手里的 "audio"；电脑安静时不发包。 */
+    const val AUDIO = 0x11
+
     const val MOUSE = 0x20
     const val WHEEL = 0x21
     const val KEY = 0x22

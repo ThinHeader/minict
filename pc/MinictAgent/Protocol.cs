@@ -11,6 +11,13 @@ internal static class MsgType
     public const byte Hello = 0x01;
     public const byte HelloAck = 0x02;
     public const byte Video = 0x10;
+
+    /// <summary>
+    /// 被控端 → 主控端：电脑正在播放的声音，s16le，采样率/声道数以握手
+    /// "audio" 字段为准（一般是 48000/2）。每包 40ms；电脑安静时不发包。
+    /// </summary>
+    public const byte Audio = 0x11;
+
     public const byte Mouse = 0x20;
     public const byte Wheel = 0x21;
     public const byte Key = 0x22;
