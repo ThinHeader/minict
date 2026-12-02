@@ -76,6 +76,9 @@ class ScreenView @JvmOverloads constructor(
     private var pendingRightClick = false
     private var longPressFired = false
 
+    /** 按下落在黑边上，这段手势要整段丢掉 */
+    private var tapOutside = false
+
     private val touchSlop = (8 * resources.displayMetrics.density).toInt()
 
     // ---- 本地光标 ----
@@ -228,12 +231,15 @@ class ScreenView @JvmOverloads constructor(
         dst.set(left, top, left + dw, top + dh)
     }
 
+    private fun ensureDst() {
+        if (!dst.isEmpty) return
+        val bmp = frame
+        if (bmp != null) computeDst(bmp.width, bmp.height)
+        else if (videoW > 0 && videoH > 0) computeDst(videoW, videoH)
+    }
+
     private fun mapPoint(x: Float, y: Float): IntArray? {
-        if (dst.isEmpty) {
-            val bmp = frame
-            if (bmp != null) computeDst(bmp.width, bmp.height)
-            else if (videoW > 0 && videoH > 0) computeDst(videoW, videoH)
-        }
+        ensureDst()
         if (dst.isEmpty) return null
         val nx = ((x - dst.left) / dst.width() * 65535f).toInt().coerceIn(0, 65535)
         val ny = ((y - dst.top) / dst.height() * 65535f).toInt().coerceIn(0, 65535)
@@ -243,6 +249,31 @@ class ScreenView @JvmOverloads constructor(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (frame == null && videoW <= 0) return false
+
+        // 上一次按下落在黑边上：整段手势作废，连 UP 也不发。
+        // 只拦 DOWN 是不够的 —— 代表我们有按下过却只收到抬起，那一下会把
+        // 电脑上的键「补」上去，松手也释放不掉。
+        if (tapOutside && event.actionMasked != MotionEvent.ACTION_DOWN) {
+            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                event.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                tapOutside = false
+            }
+            return true
+        }
+
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            ensureDst()
+            // 按比例显示后四周会留黑边，那不是电脑屏幕。
+            // 点在黑边上照样发坐标的话，鼠标会被顶到屏幕边缘，一碰就是误操作。
+            if (externalVideo && !dst.isEmpty && !dst.contains(event.x, event.y)) {
+                tapOutside = true
+                cursorShown = false
+                invalidate()
+                return true
+            }
+            tapOutside = false
+        }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

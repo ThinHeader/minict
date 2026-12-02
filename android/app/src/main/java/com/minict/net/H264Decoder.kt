@@ -50,6 +50,14 @@ class H264Decoder(private val surface: Surface) {
 
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             c.configure(format, surface, null, 0)
+            // 让解码器自己保持宽高比，而不是把画面硬铺满 Surface。
+            // 正常情况下 SurfaceView 已经被调用方调成同样的比例（这时这一行等于
+            // 没作用），但它能兜住布局还没算完就来了第一帧的情况，避免闪一下变形。
+            try {
+                c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            } catch (e: Exception) {
+                Log.w(TAG, "setVideoScalingMode: ${e.message}")
+            }
             c.start()
 
             codec = c

@@ -10,11 +10,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
+import android.view.Gravity
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -31,6 +34,8 @@ import com.minict.view.RemotePad
 import com.minict.view.ScreenView
 import com.minict.view.WindowPickerDialog
 import com.minict.voice.PhoneMic
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 class RemoteActivity : AppCompatActivity() {
 
@@ -40,6 +45,13 @@ class RemoteActivity : AppCompatActivity() {
 
     private lateinit var screenView: ScreenView
     private lateinit var videoSurface: SurfaceView
+
+    /** 当前绑给解码器的 Surface，用来判断 surfaceChanged 是不是真换了对象 */
+    private var boundSurface: Surface? = null
+
+    /** 电脑屏幕的原始宽高，来自握手。0 表示还不知道 */
+    private var videoAspectW = 0
+    private var videoAspectH = 0
     private lateinit var pad: RemotePad
     private lateinit var pill: TextView
     private lateinit var switchPanel: LinearLayout
@@ -121,18 +133,30 @@ class RemoteActivity : AppCompatActivity() {
         videoSurface = findViewById(R.id.videoSurface)
         videoSurface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                boundSurface = holder.surface
                 session?.setVideoSurface(holder.surface)
             }
 
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {
-                // 尺寸变化要重新绑一次，解码器认的是 Surface 而不是回调里的宽高
-                session?.setVideoSurface(h.surface)
+                // 只有 Surface 对象真的换了才重绑。我们按视频宽高比调 videoSurface
+                // 的布局时也会走到这里，那时 Surface 还是原来那个，重绑等于白白
+                // 重建解码器、再要一个 IDR，画面会闪一下。
+                if (h.surface !== boundSurface) {
+                    boundSurface = h.surface
+                    session?.setVideoSurface(h.surface)
+                }
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                boundSurface = null
                 session?.setVideoSurface(null)
             }
         })
+
+        // 转屏或分屏后可用区域会变，画面比例得重新算一遍
+        screenView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyVideoAspect(videoAspectW, videoAspectH)
+        }
 
         setupPad()
 
@@ -380,6 +404,38 @@ class RemoteActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    /**
+     * 让承载视频的 SurfaceView 严格等于电脑屏幕的宽高比，四周留黑边。
+     *
+     * 为什么必须这么做：MediaCodec 输出到 Surface 时，是把整帧铺满 Surface 的，
+     * 不认比例。SurfaceView 之前是 match_parent，手机竖屏（约 9:20）去装电脑的
+     * 16:9，画面就被硬生生拉长。ScreenView 那层算光标位置用的是「等比缩放后
+     * 居中」的矩形，两边不一致还会导致点屏幕右侧却点到电脑中间。
+     *
+     * 只改子 View 的布局，不动 Surface 本身：表面尺寸跟着 relayout 变，
+     * 解码器不用重建（minSdk 26，SurfaceView 恰好在 24 之后不再为尺寸变化销毁表面）。
+     */
+    private fun applyVideoAspect(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        videoAspectW = w
+        videoAspectH = h
+
+        val availW = screenView.width
+        val availH = screenView.height
+        if (availW <= 0 || availH <= 0) return
+
+        val scale = min(availW.toFloat() / w, availH.toFloat() / h)
+        val vw = (w * scale).roundToInt().coerceIn(1, availW)
+        val vh = (h * scale).roundToInt().coerceIn(1, availH)
+
+        val lp = videoSurface.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width == vw && lp.height == vh) return
+        lp.width = vw
+        lp.height = vh
+        lp.gravity = Gravity.CENTER
+        videoSurface.layoutParams = lp
+    }
+
     private fun connectTo(device: PeerDevice, isRetry: Boolean = false) {
         val myToken = ++token
         lastFps = 0.0
@@ -403,10 +459,15 @@ class RemoteActivity : AppCompatActivity() {
                 screenView.externalVideo = isH264
                 screenView.setVideoSize(info.width, info.height)
 
+                // 先把 SurfaceView 调成电脑屏幕的宽高比，再绑 Surface：
+                // 反过来的话第一帧会按全屏比例铺一次，看得见一下变形。
+                applyVideoAspect(info.width, info.height)
+
                 // Surface 通常比握手先建好（Activity 一起来就有），这里补一次绑定。
                 // 万一还没有，surfaceCreated 时也会绑。
                 val surf = videoSurface.holder.surface
                 if (isH264 && surf != null && surf.isValid) {
+                    boundSurface = surf
                     session?.setVideoSurface(surf)
                 }
 
