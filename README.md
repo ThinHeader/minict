@@ -738,3 +738,16 @@ Android MediaCodec 通常能从 SPS 的 VUI 里读出来。如果某些机型仍
 ## 协议
 
 见 `docs/PROTOCOL.md`。核心：7 字节帧头（`MC` + 类型 + 大端长度）、UDP 广播 JSON、鼠标坐标归一化到 0–65535。
+
+---
+
+## 打赏
+
+如果 Minict 帮到了你，欢迎请作者喝杯咖啡：
+
+<p align="center"><img src="docs/donate.jpg" alt="微信打赏码" width="280"></p>
+
+## 许可协议
+
+源码公开，禁止商业使用：[CC BY-NC-SA 4.0](LICENSE)（署名-非商业性使用-相同方式共享）。
+如需商业授权请提 Issue 联系。
