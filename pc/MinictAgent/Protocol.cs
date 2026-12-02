@@ -147,6 +147,21 @@ internal static class FrameCodec
 
             // 接收方向相反，开大一点有益：手机端发上来的都是小包，不会造成延迟
             socket.ReceiveBufferSize = 256 * 1024;
+
+            // TCP keepalive 兜底：手机端突然从网络消失（没发 FIN）时，
+            // 内核每 10 秒发一次探测，连续 5 秒无回应就把连接标死，
+            // 阻塞中的 Read/Write 立刻抛异常，而不是等到天荒地老。
+            // 应用层还有 15 秒静默回收做双保险，这里是更底层的第二道网。
+            try
+            {
+                // KeepAliveValues 结构：onoff(4) + keepalivetime(ms)(4) + keepaliveinterval(ms)(4)
+                var keepAlive = new byte[12];
+                BitConverter.GetBytes(1).CopyTo(keepAlive, 0);
+                BitConverter.GetBytes(10_000u).CopyTo(keepAlive, 4);
+                BitConverter.GetBytes(5_000u).CopyTo(keepAlive, 8);
+                socket.IOControl(IOControlCode.KeepAliveValues, keepAlive, null);
+            }
+            catch { /* 平台不支持就算了 */ }
         }
         catch
         {

@@ -42,6 +42,18 @@ internal sealed class Session : IFrameSink
     public string Remote { get; }
     public string DeviceName { get; private set; } = "unknown";
 
+    /// <summary>
+    /// 最近一次收到手机端任何数据的时间。手机端每 3 秒发一次心跳，
+    /// 所以这个数超过十几秒没动，基本可以断定那条连接已经死了 ——
+    /// Wi-Fi 掉线、息屏、进程被杀都可能不发 FIN，接收线程会永远阻塞在
+    /// Read 上，session 就成了僵尸，一直占着「已连接 X 台」的名额。
+    /// 回收线程靠它判断生死。
+    /// </summary>
+    private long _lastRecv = Environment.TickCount64;
+
+    /// <summary>这条连接已经静默了多少毫秒。</summary>
+    public long IdleMs => Environment.TickCount64 - Volatile.Read(ref _lastRecv);
+
     public void SetDeviceName(string name)
     {
         if (!string.IsNullOrWhiteSpace(name))
@@ -192,6 +204,7 @@ internal sealed class Session : IFrameSink
                 if (!FrameCodec.TryRead(_stream, out byte type, out byte[] payload))
                     break;
 
+                Volatile.Write(ref _lastRecv, Environment.TickCount64);
                 Handle(type, payload);
             }
         }
@@ -372,6 +385,7 @@ internal sealed class SessionServer : IDisposable
     private readonly AudioStreamService _audio = new();
     private TcpListener? _listener;
     private Thread? _acceptThread;
+    private Thread? _reaper;
     private volatile bool _running;
 
     /// <summary>麦克风是独占资源，同一时刻只让一台主控端说话。</summary>
@@ -489,6 +503,39 @@ internal sealed class SessionServer : IDisposable
 
         _acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "minict-accept" };
         _acceptThread.Start();
+
+        // 僵尸回收。手机端每 3 秒一次心跳，15 秒毫无动静的连接必然已经死了，
+        // 只是没发 FIN（Wi-Fi 掉线、息屏、进程被杀都会这样），接收线程还傻等在
+        // Read 上。以前没有任何回收，这些僵尸越攒越多，托盘显示「已连接 12 台」
+        // 实际一台都没有。强制关掉 socket，收发线程会立刻带着异常退出。
+        _reaper = new Thread(ReapLoop) { IsBackground = true, Name = "minict-reaper" };
+        _reaper.Start();
+    }
+
+    /// <summary>静默超过这个时长且没有任何收包的连接视为已死。</summary>
+    private static readonly long ZombieAfterMs = 15_000;
+
+    private void ReapLoop()
+    {
+        while (_running)
+        {
+            Session[] snapshot;
+            lock (_sessions) snapshot = _sessions.ToArray();
+
+            foreach (var s in snapshot)
+            {
+                if (s.IdleMs < ZombieAfterMs) continue;
+                try
+                {
+                    File.AppendAllText(Path.Combine(Path.GetTempPath(), "minict-session.log"),
+                        $"{DateTime.Now:HH:mm:ss.fff} REAP zombie: {s.Remote} \"{s.DeviceName}\" idle {(s.IdleMs / 1000.0):F1}s{Environment.NewLine}");
+                }
+                catch { }
+                s.Close();
+            }
+
+            Thread.Sleep(3000);
+        }
     }
 
     private void AcceptLoop()
@@ -550,12 +597,6 @@ internal sealed class SessionServer : IDisposable
                 if (_pump.Source.H264Enabled) _pump.Source.RequestKeyFrame();
 
                 lock (_sessions) _sessions.Add(session);
-
-                // 先起收发线程，再把 session 挂到采集泵上：
-                // 反过来的话，第一帧可能在写线程存在之前就塞进 _pendingFrame，
-                // 白白占着内存，也让「谁先到」变得不确定。
-                session.Start();
-                _pump.AddSink(session);
 
                 // 第一台主控端连上来才开音频采集，最后一台走了就停：
                 // 没人听的时候让 WASAPI 白跑没有意义。
