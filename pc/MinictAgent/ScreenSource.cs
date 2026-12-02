@@ -39,18 +39,23 @@ internal readonly record struct QualityLevel(int Quality, int Fps, bool Half);
 internal sealed class ScreenSource : IDisposable
 {
     /// <summary>
-    /// 降档只降质量不降分辨率：实测缩放比编码还贵
-    /// （1080p→1600 用 GDI+ 要 34–78ms，编码才 18ms），
-    /// 而且分辨率一降字就糊。缩放在这台机器上是纯亏本买卖。
+    /// 降档只动帧率和 JPEG 质量，**分辨率永不降**。
+    ///
+    /// 之前这里后面挂着三档半尺寸（960×540），理由是「帧率掉到 20 以下太卡」。
+    /// 实际用下来这是最坏的一种交换：960×540 铺到 1080p 的手机屏上要放大 2 倍，
+    /// 文字全成毛边，而用户感知到的第一件事就是「糊」，不是「卡」。
+    /// 宁可 16fps 的全尺寸清晰画面，也不要 26fps 的半尺寸糊画面。
+    ///
+    /// 质量下限也从 50 提到 66：JPEG q50 在文字边缘的块效应非常明显，
+    /// q66 以上才勉强能看清小字号。
     /// </summary>
     private static readonly QualityLevel[] Ladder =
     {
-        new(78, 30, false),
-        new(66, 30, false),
-        new(54, 26, false),
-        new(78, 30, true),
-        new(64, 26, true),
-        new(50, 22, true),
+        new(85, 30, false),
+        new(78, 28, false),
+        new(74, 24, false),
+        new(70, 20, false),
+        new(66, 16, false),
     };
 
     private readonly ScreenSourceOptions _opt;
@@ -66,6 +71,7 @@ internal sealed class ScreenSource : IDisposable
     private DesktopCapture? _gdi;
     private Path _path = Path.Undecided;
     private long _probeAt;
+    private long _dxgiRetryAt;
     private string? _pathNote;
 
     private Bitmap? _scaled;
@@ -286,7 +292,29 @@ internal sealed class ScreenSource : IDisposable
 
         _path = Path.Gdi;
         _pathNote = dxgiWhy;
+        _dxgiRetryAt = now + 30_000;
         Debug.WriteLine("[capture] 退回 GDI 抓屏 —— " + dxgiWhy);
+    }
+
+    /// <summary>
+    /// GDI 状态下每 30 秒回头看一次 DXGI 能不能开了。
+    ///
+    /// 这段以前是缺的：注释写着「30 秒重试一次」，实现却只在抓屏失败时把
+    /// _path 重置成 Undecided，也就是说一旦启动时名额被投屏/模拟器占满、
+    /// 退回 GDI，就永远不会再回到快路径 —— 关掉那些软件也没用，
+    /// 只能重启被控端。实测这台机器上 DXGI 后来又空出来了，
+    /// 但进程还在 GDI 上跑 47ms/帧，白白糊了一整场。
+    /// </summary>
+    internal void RetryDxgiIfPossible()
+    {
+        if (_path != Path.Gdi) return;
+        var now = Environment.TickCount64;
+        if (now < _dxgiRetryAt) return;
+        _dxgiRetryAt = now + 30_000;
+
+        _path = Path.Undecided;
+        _probeAt = 0;
+        SelectPath();
     }
 
     private void EnsureScaled(int dw, int dh)
@@ -473,6 +501,9 @@ internal sealed class FramePump : IDisposable
                 _preciseTimer = true;
             }
 
+            // 每隔 30 秒回头试一次 DXGI：投屏软件关掉之后要能自己爬回快路径
+            _source.RetryDxgiIfPossible();
+
             bool hot = IsHot;
             int budgetMs = hot ? 0 : 1000 / Math.Max(1, _source.TargetFps);
 
@@ -524,10 +555,14 @@ internal sealed class FramePump : IDisposable
                             _source.Downgrade();
                         }
                     }
-                    else if (produced && cost < budget * 0.55)
+                    // 回升阈值从 0.55 放到 0.85：0.55 太苛刻，DXGI 路径单帧 30ms
+                    // 对 33ms 预算明明是合格的（能跑满 30fps），却永远算不出
+                    // 「还有余量」，于是一路停在低档上不来 —— 这也是画面发糊的
+                    // 一个来源：机器明明扛得住 q85，却长期停在 q70。
+                    else if (produced && cost < budget * 0.85)
                     {
                         _badSeconds = 0;
-                        if (++_healthySeconds >= 6)
+                        if (++_healthySeconds >= 5)
                         {
                             _healthySeconds = 0;
                             _source.Upgrade();
