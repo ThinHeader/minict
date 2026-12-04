@@ -1,3 +1,4 @@
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using SherpaOnnx;
 
@@ -6,10 +7,13 @@ namespace MinictAgent;
 /// <summary>
 /// 被控端语音识别（按住说话）。
 ///
-/// 两种音频来源：
+/// 三种音频来源：
 /// 1. <b>手机麦克风（默认）</b>——手机就在嘴边，一定收得到人声。音频走局域网送到本机，
 ///    识别仍在本机跑。这是主路径：真实场景里电脑可能没有麦克风、或者桌面麦离人三米远。
 /// 2. <b>本机麦克风</b>——手机没给权限、或者想直接用电脑说话时的退路。
+///    远程控制软件（UU远程/ToDesk）注册的虚拟麦克风也走这条，此时它是有用的。
+/// 3. <b>输出声卡回环</b>——抓"这台电脑正在放什么"。远程软件如果把对端人声当普通音频播放，
+///    只有这条路能拿到，录音设备列表里根本看不到它。
 ///
 /// 为什么识别不放在手机上：国内大量安卓机没有系统语音服务，或者被厂商换成了
 /// 必须联网登录的自家语音助手，主控端随时"找不到服务"。
@@ -40,6 +44,13 @@ internal sealed class VoiceRecognizer : IDisposable
     private WaveInEvent? _mic;
     private VoiceOverlayForm? _overlay;
 
+    // 回环采集的三个引用。MMDevice 和枚举器必须活到采集结束，
+    // 提前释放会让 WASAPI 的音频客户端拿到失效的 COM 接口。
+    private WasapiLoopbackCapture? _loopback;
+    private MMDevice? _loopDevice;
+    private MMDeviceEnumerator? _loopOwner;
+    private Pcm16kConverter? _converter;
+
     /// <summary>
     /// 这一句累积的采样。非流式识别必须攒够整段才能解，
     /// 一句话按 10 秒算也就 160k 个 float（640KB），内存不是问题。
@@ -61,7 +72,8 @@ internal sealed class VoiceRecognizer : IDisposable
     private int _peak;
     private long _samples;
 
-    private int _deviceNumber = -1;
+    /// <summary>当前音源。麦克风设备或输出声卡回环，开录前由 StartCore 重新解析一次。</summary>
+    private VoiceSource _source = new(VoiceSourceKind.Microphone, -1, "系统默认输入设备", false);
 
     /// <summary>上一次收到手机音频的时刻（TickCount64），看门狗用。</summary>
     private long _lastAudioAt;
@@ -83,8 +95,14 @@ internal sealed class VoiceRecognizer : IDisposable
 
     public string EngineName { get; private set; } = "正在加载模型…";
 
-    /// <summary>本机录音设备名，界面上要显示出来——否则用户永远不知道在录哪个设备。</summary>
-    public string MicName { get; private set; } = "未选择";
+    /// <summary>当前音源名，界面上要显示出来——否则用户永远不知道在录哪个设备。</summary>
+    public string MicName => _source.Name;
+
+    /// <summary>带类型的音源描述（"输出声卡回环 · 扬声器"），给状态行用。</summary>
+    public string SourceLabel => _source.Label;
+
+    /// <summary>当前音源是不是输出声卡回环。失败提示要按这个区分措辞。</summary>
+    public bool IsLoopbackSource => _source.IsLoopback;
 
     /// <summary>
     /// 强制用本机麦克风。手机按住说话时如果打开这个，就忽略手机上传的音频。
@@ -93,7 +111,7 @@ internal sealed class VoiceRecognizer : IDisposable
     public bool ForceLocalMic { get; set; }
 
     /// <summary>当前实际音源，界面显示用。</summary>
-    public string SourceName => _remote ? "手机麦克风" : MicName;
+    public string SourceName => _remote ? "手机麦克风" : _source.Label;
 
     /// <summary>上一次识别结果或错误，给界面用。</summary>
     public string LastMessage { get; private set; } = "";
@@ -104,10 +122,9 @@ internal sealed class VoiceRecognizer : IDisposable
     public VoiceRecognizer(string modelDir)
     {
         _modelDir = modelDir;
-        _deviceNumber = MicSelector.ResolveByName(AgentConfig.Get("mic"), out string resolved);
-        MicName = resolved;
+        _source = VoiceSource.Resolve(AgentConfig.Get("mic"));
         _watchdog = new System.Threading.Timer(_ => CheckWatchdog(), null, 600, 400);
-        Log($"本机录音设备: [{_deviceNumber}] {resolved}");
+        Log($"本机音源: {_source.Label}");
     }
 
     /// <summary>手机那头没声了就收麦。本机麦克风不走这条（驱动回调没有包的概念）。</summary>
@@ -132,13 +149,12 @@ internal sealed class VoiceRecognizer : IDisposable
         catch { }
     }
 
-    /// <summary>切换本机录音设备并记住选择。</summary>
-    public void SetDevice(int index, string name)
+    /// <summary>切换音源并记住选择。麦克风和输出回环都走这里。</summary>
+    public void SetSource(VoiceSource source)
     {
-        _deviceNumber = index;
-        MicName = name;
-        AgentConfig.Set("mic", name);
-        Log($"切换录音设备: [{index}] {name}");
+        _source = source;
+        AgentConfig.Set("mic", source.Persist);
+        Log($"切换音源: {source.Label}");
     }
 
     /// <summary>
@@ -245,28 +261,70 @@ internal sealed class VoiceRecognizer : IDisposable
         if (_active) Stop();
 
         WaveInEvent? mic = null;
+        WasapiLoopbackCapture? loop = null;
+        MMDevice? loopDevice = null;
+        MMDeviceEnumerator? loopOwner = null;
+        Pcm16kConverter? converter = null;
 
         if (!remote)
         {
-            // 设备可能在两次说话之间被拔掉或重排，每次开录都重新解析一次
-            if (!string.IsNullOrWhiteSpace(AgentConfig.Get("mic")))
-            {
-                _deviceNumber = MicSelector.ResolveByName(AgentConfig.Get("mic"), out string resolved);
-                MicName = resolved;
-            }
+            // 设备可能在两次说话之间被拔掉、改名或重排，每次开录都重新解析一次。
+            // 回环尤其要注意：输出设备的索引会随插拔变化，按名字重新解析才不会录到别处。
+            string? saved = AgentConfig.Get("mic");
+            if (!string.IsNullOrWhiteSpace(saved))
+                _source = VoiceSource.Resolve(saved);
 
-            mic = new WaveInEvent
+            if (_source.IsLoopback)
             {
-                DeviceNumber = _deviceNumber,
-                WaveFormat = new WaveFormat(16000, 16, 1),
-                BufferMilliseconds = 100,
-                NumberOfBuffers = 4
-            };
-            mic.DataAvailable += OnAudio;
-            mic.RecordingStopped += (_, e) =>
+                try
+                {
+                    var opened = VoiceSource.OpenRender(_source.Name);
+                    if (opened is null)
+                    {
+                        _lastError = $"找不到输出设备「{_source.Name}」，可能已拔掉或在声音设置里被禁用";
+                        Log(_lastError);
+                        Fail(_lastError);
+                        return;
+                    }
+
+                    (loopDevice, loopOwner) = opened.Value;
+                    loop = new WasapiLoopbackCapture(loopDevice);
+                    converter = new Pcm16kConverter(loop.WaveFormat);
+
+                    // WASAPI 的格式由系统混音决定（一般 48k 立体声 float32），
+                    // 不能像 WaveIn 那样直接指定 16k 单声道，只能采完自己转。
+                    Log($"回环格式 {loop.WaveFormat.SampleRate}Hz {loop.WaveFormat.Channels}ch {loop.WaveFormat.Encoding}");
+
+                    loop.DataAvailable += OnLoopbackData;
+                    loop.RecordingStopped += (_, e) =>
+                    {
+                        if (e.Exception is not null) Log("回环录音异常: " + e.Exception.Message);
+                    };
+                }
+                catch (Exception ex)
+                {
+                    _lastError = $"输出设备回环打不开（{_source.Name}）：{ex.Message}";
+                    Log(_lastError);
+                    try { loopOwner?.Dispose(); } catch { }
+                    Fail(_lastError);
+                    return;
+                }
+            }
+            else
             {
-                if (e.Exception is not null) Log("录音异常: " + e.Exception.Message);
-            };
+                mic = new WaveInEvent
+                {
+                    DeviceNumber = _source.Index,
+                    WaveFormat = new WaveFormat(16000, 16, 1),
+                    BufferMilliseconds = 100,
+                    NumberOfBuffers = 4
+                };
+                mic.DataAvailable += OnAudio;
+                mic.RecordingStopped += (_, e) =>
+                {
+                    if (e.Exception is not null) Log("录音异常: " + e.Exception.Message);
+                };
+            }
         }
 
         lock (_audioLock)
@@ -283,6 +341,10 @@ internal sealed class VoiceRecognizer : IDisposable
         lock (_stateLock)
         {
             _mic = mic;
+            _loopback = loop;
+            _loopDevice = loopDevice;
+            _loopOwner = loopOwner;
+            _converter = converter;
             _active = true;
         }
 
@@ -295,18 +357,21 @@ internal sealed class VoiceRecognizer : IDisposable
 
         try
         {
-            mic!.StartRecording();
+            if (loop is not null) loop.StartRecording();
+            else mic!.StartRecording();
         }
         catch (Exception ex)
         {
-            _lastError = $"麦克风打开失败（{MicName}）：{ex.Message}";
+            _lastError = _source.IsLoopback
+                ? $"输出设备回环启动失败（{_source.Name}）：{ex.Message}"
+                : $"麦克风打开失败（{_source.Name}）：{ex.Message}";
             Log(_lastError);
             StopInternal();
             Fail(_lastError);
             return;
         }
 
-        Log($"开始录音 [{_deviceNumber}] {MicName}");
+        Log($"开始采集 {_source.Label}");
         ShowOverlay();
     }
 
@@ -322,6 +387,19 @@ internal sealed class VoiceRecognizer : IDisposable
     }
 
     private void OnAudio(object? sender, WaveInEventArgs e) => ProcessPcm(e.Buffer, e.BytesRecorded);
+
+    /// <summary>
+    /// 回环来的原始音频是系统混音格式，先降到 16k 单声道再走同一条取值路径，
+    /// 这样识别、剪静音、浮窗电平全部复用，不出现两套行为。
+    /// </summary>
+    private void OnLoopbackData(object? sender, WaveInEventArgs e)
+    {
+        var conv = _converter;
+        if (conv is null) return;
+
+        var pcm = conv.Convert(e.Buffer, e.BytesRecorded);
+        if (pcm.Length > 0) ProcessPcm(pcm, pcm.Length);
+    }
 
     /// <summary>
     /// 两种音源共用一条取值路径，保证行为完全一致。
@@ -384,13 +462,23 @@ internal sealed class VoiceRecognizer : IDisposable
     public void Stop()
     {
         WaveInEvent? mic;
+        WasapiLoopbackCapture? loop;
+        MMDevice? loopDevice;
+        MMDeviceEnumerator? loopOwner;
 
         lock (_stateLock)
         {
             if (!_active) return;
             _active = false;
             mic = _mic;
+            loop = _loopback;
+            loopDevice = _loopDevice;
+            loopOwner = _loopOwner;
             _mic = null;
+            _loopback = null;
+            _loopDevice = null;
+            _loopOwner = null;
+            _converter = null;
         }
 
         // 关键：StopRecording 必须在锁外调用。
@@ -402,6 +490,18 @@ internal sealed class VoiceRecognizer : IDisposable
             try { mic.StopRecording(); } catch { }
             try { mic.Dispose(); } catch { }
         }
+
+        // 回环同理：WASAPI 的采集线程也卡在 ProcessPcm 的 _audioLock 上。
+        // 设备与枚举器必须等采集停了再放，否则音频客户端会拿到失效的 COM 接口。
+        if (loop is not null)
+        {
+            try { loop.DataAvailable -= OnLoopbackData; } catch { }
+            try { loop.StopRecording(); } catch { }
+            try { loop.Dispose(); } catch { }
+        }
+
+        try { loopDevice?.Dispose(); } catch { }
+        try { loopOwner?.Dispose(); } catch { }
 
         bool remote = _remote;
         string source = SourceName;
@@ -536,15 +636,24 @@ internal sealed class VoiceRecognizer : IDisposable
             {
                 message = remote
                     ? "没收到手机音频，检查手机的麦克风权限"
-                    : $"麦克风没有数据（{source}）";
+                    : _source.IsLoopback
+                        ? $"输出声卡「{_source.Name}」没有收到音频，确认它就是远程软件在用的那台设备"
+                        : $"麦克风没有数据（{_source.Name}）";
             }
             else if (peak <= 20)
             {
-                message = remote
-                    ? $"手机麦克风没有声音（峰值 {peak}），说话时靠近手机一点"
-                    : MicSelector.IsVirtual(MicName)
-                        ? $"当前麦克风是虚拟声卡（{MicName}），听不到人声，请在托盘切换输入设备"
-                        : $"麦克风没有声音（{MicName}），检查是否被静音";
+                // 虚拟设备和回环的"没有声音"是两回事：前者要远程软件在推，后者要远程软件在放。
+                // 笼统说一句"听不到人声"，用户只会去换设备，换哪个都不对。
+                if (remote)
+                    message = $"手机麦克风没有声音（峰值 {peak}），说话时靠近手机一点";
+                else if (_source.IsLoopback)
+                    message = $"输出声卡「{_source.Name}」没有声音：确认远程软件正把对端语音放到这台设备上。" +
+                              "若它是用虚拟麦克风送声的，改选上面那组里的虚拟麦克风";
+                else if (_source.Virtual)
+                    message = $"「{_source.Name}」没有声音：这是虚拟声卡，需要远程软件（UU远程 / ToDesk）" +
+                              "正把对端语音推进来。没连远程时它本来就是纯静音";
+                else
+                    message = $"麦克风没有声音（{_source.Name}），检查是否被静音";
             }
             else if (seconds < 0.35)
             {
@@ -568,18 +677,41 @@ internal sealed class VoiceRecognizer : IDisposable
 
     private void StopInternal()
     {
+        WaveInEvent? mic;
+        WasapiLoopbackCapture? loop;
+        MMDevice? loopDevice;
+        MMDeviceEnumerator? loopOwner;
+
         lock (_stateLock)
         {
             _active = false;
-            var mic = _mic;
+            mic = _mic;
+            loop = _loopback;
+            loopDevice = _loopDevice;
+            loopOwner = _loopOwner;
             _mic = null;
-            if (mic is not null)
-            {
-                try { mic.DataAvailable -= OnAudio; } catch { }
-                try { mic.StopRecording(); } catch { }
-                try { mic.Dispose(); } catch { }
-            }
+            _loopback = null;
+            _loopDevice = null;
+            _loopOwner = null;
+            _converter = null;
         }
+
+        if (mic is not null)
+        {
+            try { mic.DataAvailable -= OnAudio; } catch { }
+            try { mic.StopRecording(); } catch { }
+            try { mic.Dispose(); } catch { }
+        }
+
+        if (loop is not null)
+        {
+            try { loop.DataAvailable -= OnLoopbackData; } catch { }
+            try { loop.StopRecording(); } catch { }
+            try { loop.Dispose(); } catch { }
+        }
+
+        try { loopDevice?.Dispose(); } catch { }
+        try { loopOwner?.Dispose(); } catch { }
 
         lock (_audioLock)
         {

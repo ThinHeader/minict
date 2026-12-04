@@ -472,7 +472,11 @@ internal sealed class SessionServer : IDisposable
         _voiceSession = session;
 
         // 默认吃手机麦克风：手机就在嘴边，桌面麦经常根本收不到人声。
-        // ForceLocalMic 打开时忽略手机音频，改用本机录音设备。
+        //
+        // ForceLocalMic 打开时忽略手机送来的音频，改用被控端自己选的音源。
+        // 这是"走远程应用的声卡"的关键：人在手机旁边，按不到电脑键盘的热键，
+        // 只能靠手机按住说话来触发，音频却要走被控端的回环或虚拟麦克风。
+        // 手机照样会推 VOICE_AUDIO，但 FeedRemote 在非远端模式下直接丢弃。
         if (fromPhone && !Voice.ForceLocalMic)
             Voice.StartRemote();
         else

@@ -14,10 +14,16 @@ internal sealed record MicDevice(int Index, string Name, bool Virtual);
 /// 而且从代码上完全看不出问题，因为录音、解码、注入每一步都没报错。
 ///
 /// 实测这台机器：默认设备峰值 2（ToDesk 虚拟声卡），Realtek 麦克风阵列峰值 520。
+///
+/// 注意这只管"没指定设备时挑哪个默认值"。用户主动选虚拟设备是另一回事——
+/// 他可能正走远程软件送进来的声音，那种情况下虚拟声卡就是唯一正确的选择，不能拦。
 /// </summary>
 internal static class MicSelector
 {
-    /// <summary>出现这些词的基本可以判定是虚拟声卡或回环设备，采不到真实人声。</summary>
+    /// <summary>
+    /// 名字像虚拟声卡或回环设备的。只用于两件事：给默认选择降权、在菜单里标个「虚拟」。
+    /// 不再据此判它"不可用"——判断设备有没有声音只能看峰值，不能看名字。
+    /// </summary>
     private static readonly string[] VirtualHints =
     {
         "virtual", "虚拟", "todesk", "uu远程", "vb-audio", "voicemeeter", "cable",

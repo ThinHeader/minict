@@ -27,7 +27,7 @@ public sealed class MainForm : Form
     private readonly Label _lblHint = new();
     private readonly CheckBox _chkAllow = new();
     private readonly Button _btnVoiceTest;
-    private readonly ToolStripMenuItem _mnForceLocal = new("用本机麦克风识别");
+    private readonly ToolStripMenuItem _mnForceLocal = new("手机按住时用电脑这头的音源");
     private readonly ToolStripMenuItem _mnHotkey = new("语音快捷键");
     private readonly NotifyIcon _tray;
     private bool _realExit;
@@ -85,7 +85,8 @@ public sealed class MainForm : Form
 
         _mnForceLocal.CheckOnClick = true;
         _mnForceLocal.Checked = _voice.ForceLocalMic;
-        _mnForceLocal.ToolTipText = "默认用手机麦克风（就在嘴边）。勾上则忽略手机音频，改用这台电脑的录音设备。";
+        _mnForceLocal.ToolTipText = "默认用手机麦克风（就在嘴边）。勾上则忽略手机送来的音频，" +
+                                    "改用这台电脑选的音源——包括输出声卡回环。";
         _mnForceLocal.Click += (_, _) =>
         {
             _voice.ForceLocalMic = _mnForceLocal.Checked;
@@ -171,12 +172,12 @@ public sealed class MainForm : Form
         // 录音设备必须显式显示。默认设备常常是 ToDesk / UU远程 之类的虚拟声卡，
         // 录出来永远是静音，而界面上一切正常——这是最坑的一种失败。
         ConfigureRow(_lblMic, 226, Color.FromArgb(113, 113, 122), 9f, FontStyle.Regular);
-        _lblMic.Text = $"麦克风：{_voice.MicName}";
+        _lblMic.Text = $"音源：{_voice.SourceLabel}";
         _lblMic.Cursor = Cursors.Hand;
         _lblMic.Click += (_, _) => ShowMicMenu();
 
         var micTip = new ToolTip();
-        micTip.SetToolTip(_lblMic, "点击切换录音设备");
+        micTip.SetToolTip(_lblMic, "点击切换语音音源：本机麦克风，或输出声卡回环（抓远程应用的声音）");
 
         _chkAllow.Text = "允许手机控制本机（关闭后只能观看）";
         _chkAllow.Checked = true;
@@ -476,7 +477,7 @@ public sealed class MainForm : Form
         _mnHotkey.Text = $"语音快捷键（{_hotkey.Text}）";
 
         string prefix = _hotkeyRegistered
-            ? $"按住 {_hotkey.Text} 用本机麦克风说话，松手自动上屏"
+            ? $"按住 {_hotkey.Text} 用「{_voice.SourceLabel}」说话，松手自动上屏"
             : $"{_hotkey.Text} 被占用，语音快捷键不可用";
 
         _lblHint.Text = prefix + "\n关闭窗口会最小化到托盘，服务继续运行";
@@ -493,33 +494,17 @@ public sealed class MainForm : Form
         catch { }
     }
 
-    /// <summary>录音设备选择菜单。虚拟声卡必须能手动排除，否则永远是"没听清"。</summary>
+    /// <summary>
+    /// 音源选择菜单：先列输出声卡回环，再列本机麦克风。
+    ///
+    /// 为什么两组都摆出来：远程控制软件把对端人声送进电脑有两条路，走哪条取决于软件实现，
+    /// 用户在界面上完全看不出来。要么它注册一个虚拟麦克风，要么它把声音当普通音频播放出去
+    /// （后者只有回环抓得到）。只给一组，就有一半的人怎么选都不对。
+    /// </summary>
     private void ShowMicMenu()
     {
-        var devices = MicSelector.All();
         var menu = new ContextMenuStrip();
-
-        if (devices.Count == 0)
-        {
-            menu.Items.Add(new ToolStripMenuItem("没有找到录音设备") { Enabled = false });
-        }
-
-        foreach (var d in devices)
-        {
-            var text = d.Virtual ? d.Name + "（虚拟，采不到人声）" : d.Name;
-            var item = new ToolStripMenuItem(text)
-            {
-                Checked = d.Name == _voice.MicName,
-                CheckOnClick = false
-            };
-            var captured = d;
-            item.Click += (_, _) =>
-            {
-                _voice.SetDevice(captured.Index, captured.Name);
-                RefreshStatus();
-            };
-            menu.Items.Add(item);
-        }
+        BuildSourceItems(menu.Items);
 
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("重新检测设备", null, (_, _) => RefreshStatus()));
@@ -539,22 +524,80 @@ public sealed class MainForm : Form
     private void FillMicMenu(ToolStripMenuItem parent)
     {
         parent.DropDownItems.Clear();
+        BuildSourceItems(parent.DropDownItems);
+    }
 
-        foreach (var d in MicSelector.All())
+    /// <summary>两组音源：输出声卡回环 + 本机麦克风。托盘菜单和状态行共用。</summary>
+    private void BuildSourceItems(ToolStripItemCollection items)
+    {
+        var all = VoiceSource.All();
+        var loops = all.Where(s => s.IsLoopback).ToList();
+        var mics = all.Where(s => !s.IsLoopback).ToList();
+
+        if (loops.Count > 0)
         {
-            var text = d.Virtual ? d.Name + "（虚拟，采不到人声）" : d.Name;
-            var item = new ToolStripMenuItem(text) { Checked = d.Name == _voice.MicName };
-            var captured = d;
-            item.Click += (_, _) =>
+            items.Add(new ToolStripMenuItem("输出声卡 —— 抓远程软件正在播放的声音") { Enabled = false });
+
+            foreach (var s in loops)
             {
-                _voice.SetDevice(captured.Index, captured.Name);
-                RefreshStatus();
-            };
-            parent.DropDownItems.Add(item);
+                var item = new ToolStripMenuItem(s.Name + "   · 回环")
+                {
+                    Checked = _voice.IsLoopbackSource && s.Name == _voice.MicName,
+                    CheckOnClick = false
+                };
+                var captured = s;
+                item.Click += (_, _) =>
+                {
+                    SelectSource(captured);
+                    RefreshStatus();
+                };
+                items.Add(item);
+            }
+
+            items.Add(new ToolStripSeparator());
         }
 
-        if (parent.DropDownItems.Count == 0)
-            parent.DropDownItems.Add(new ToolStripMenuItem("没有找到录音设备") { Enabled = false });
+        items.Add(new ToolStripMenuItem("本机麦克风 —— 含远程软件的虚拟麦克风") { Enabled = false });
+
+        foreach (var s in mics)
+        {
+            var item = new ToolStripMenuItem(s.Virtual ? s.Name + "   · 虚拟" : s.Name)
+            {
+                Checked = !_voice.IsLoopbackSource && s.Name == _voice.MicName,
+                CheckOnClick = false
+            };
+            var captured = s;
+            item.Click += (_, _) =>
+            {
+                SelectSource(captured);
+                RefreshStatus();
+            };
+            items.Add(item);
+        }
+
+        if (mics.Count == 0)
+            items.Add(new ToolStripMenuItem("没有找到录音设备") { Enabled = false });
+    }
+
+    /// <summary>
+    /// 切换音源。选了回环就顺带把「手机按住时用电脑这头的音源」勾上——
+    /// 不勾的话手机会把自己麦克风的声音推上来，回环白选，用户只会看到"没反应"。
+    /// 勾完仍可手动取消，这里只是把必踩的坑填掉。
+    /// </summary>
+    private void SelectSource(VoiceSource source)
+    {
+        _voice.SetSource(source);
+
+        if (source.IsLoopback && !_mnForceLocal.Checked)
+        {
+            _mnForceLocal.Checked = true;
+            _voice.ForceLocalMic = true;
+            AgentConfig.Set("voice.local", "1");
+            LogHotkey("选回环音源，已自动切到「手机按住时用电脑这头的音源」");
+        }
+
+        // 提示行里写着正在用哪个音源，换完必须刷新
+        UpdateHotkeyHint();
     }
 
     private void RefreshStatus()
@@ -593,13 +636,14 @@ public sealed class MainForm : Form
         }
         else if (_voice.ForceLocalMic)
         {
-            var sel = MicSelector.IsVirtual(_voice.MicName) ? "（虚拟设备，采不到人声）" : "";
-            _lblMic.Text = $"音源：本机麦克风 · {_voice.MicName}{sel}";
+            _lblMic.Text = $"音源：{_voice.SourceLabel}";
             _lblMic.ForeColor = Color.FromArgb(113, 113, 122);
         }
         else
         {
-            _lblMic.Text = "音源：手机麦克风（按住说话，走局域网传到本机识别）";
+            // 手机没连时，本机热键走的就是下面这个音源。两件事都写出来，
+            // 否则用户选了回环却看到"手机麦克风"，会以为选择没生效。
+            _lblMic.Text = $"音源：手机麦克风   ·   本机热键：{_voice.SourceLabel}";
             _lblMic.ForeColor = Color.FromArgb(113, 113, 122);
         }
 

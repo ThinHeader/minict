@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>LoopbackProbe</AssemblyName>
+    <RootNamespace>LoopbackProbe</RootNamespace>
+    <!-- 只编译 Program.cs：重采样器直接链接被控端的源文件，测的就是上线那份代码 -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\pc\MinictAgent\Pcm16kConverter.cs" Link="Pcm16kConverter.cs" />
+    <Compile Include="..\..\pc\MinictAgent\VoiceSource.cs" Link="VoiceSource.cs" />
+    <Compile Include="..\..\pc\MinictAgent\MicSelector.cs" Link="MicSelector.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.3" />
+  </ItemGroup>
+
+</Project>
