@@ -28,8 +28,25 @@ public sealed class MainForm : Form
     private readonly CheckBox _chkAllow = new();
     private readonly Button _btnVoiceTest;
     private readonly ToolStripMenuItem _mnForceLocal = new("用本机麦克风识别");
+    private readonly ToolStripMenuItem _mnHotkey = new("语音快捷键");
     private readonly NotifyIcon _tray;
     private bool _realExit;
+
+    // ---- 被控端本机语音热键 ----
+    private const int HotkeyId = 0x4D01;   // WM_HOTKEY 的 id，随便取的固定值
+    private const int WM_HOTKEY = 0x0312;
+
+    /// <summary>当前生效的键位。null = 用户关掉了快捷键。</summary>
+    private HotkeyBinding? _hotkey = VoiceHotkeys.Default;
+
+    /// <summary>注册成功没有。"被别的程序占了"必须让用户看见，否则按了没反应只能猜。</summary>
+    private bool _hotkeyRegistered;
+
+    /// <summary>这一句是不是快捷键起的头。松手只收自己开的这一句，不误伤手机那路。</summary>
+    private volatile bool _hotkeyRecording;
+
+    /// <summary>松手监听线程的停止信号。</summary>
+    private volatile bool _watchRelease;
 
     public MainForm()
     {
@@ -60,6 +77,11 @@ public sealed class MainForm : Form
         var micMenu = new ToolStripMenuItem("语音输入设备");
         micMenu.DropDownOpening += (_, _) => FillMicMenu(micMenu);
         menu.Items.Add(micMenu);
+
+        // 快捷键子菜单：勾选项实时反映"按住说话"用的是哪种键。
+        // 注册失败也要在这里说明白——不然用户按了没反应，只会以为程序坏了。
+        _mnHotkey.DropDownOpening += (_, _) => FillHotkeyMenu();
+        menu.Items.Add(_mnHotkey);
 
         _mnForceLocal.CheckOnClick = true;
         _mnForceLocal.Checked = _voice.ForceLocalMic;
@@ -94,6 +116,21 @@ public sealed class MainForm : Form
 
         RefreshStatus();
         LogStartup();
+    }
+
+    /// <summary>热键只在第一次显示时应用一次。Hide 之后再次 Show 也会走 OnShown，
+    /// 每次都重新注册会在中间留一段空窗，注册失败还会重复弹提示。</summary>
+    private bool _hotkeyApplied;
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+
+        if (_hotkeyApplied) return;
+        _hotkeyApplied = true;
+
+        // 热键必须等窗口句柄存在才能注册。窗口 Hide 到托盘后句柄仍然在，热键一直有效。
+        ApplyHotkey(AgentConfig.Get("voice.hotkey"), persist: false);
     }
 
     private void BuildUi()
@@ -218,13 +255,242 @@ public sealed class MainForm : Form
         if (_voice.IsActive)
         {
             _voice.Stop();
+            _hotkeyRecording = false;
             _btnVoiceTest.Text = "试一下语音";
         }
         else
         {
+            // 和快捷键一样，先踢掉手机那一路：否则手机松手发的 VOICE_STOP
+            // 会把本机这句从中间截断（StopVoice 只认 _voiceOwner）。
+            _server.ClaimLocalVoice();
             _voice.Start();
             _btnVoiceTest.Text = _voice.IsActive ? "结束（说话）" : "试一下语音";
         }
+    }
+
+    // ================= 被控端本机语音热键 =================
+
+    /// <summary>
+    /// 装上/换掉快捷键。saved 是配置里的原值（null 表示没配过）。
+    /// persist=false 用于启动时读取，避免把默认值又写回配置文件。
+    /// </summary>
+    private void ApplyHotkey(string? saved, bool persist)
+    {
+        var binding = VoiceHotkeys.Parse(saved);
+
+        // 正在录音时换键：先收尾这一句（会正常解码上屏），否则松手监听盯着旧键，
+        // 新键又立刻生效，会出现"说一半被打断"的错觉。
+        if (_hotkeyRecording) EndHotkeyVoice("切换快捷键");
+
+        UnregisterVoiceHotkey();
+        _hotkey = binding;
+
+        if (binding is not null && IsHandleCreated)
+        {
+            // MOD_NOREPEAT：长按只报一次，否则按住 Space 会不停收到 WM_HOTKEY，
+            // 每次都被当成"再按一下"把录音提前结束。
+            _hotkeyRegistered = VoiceHotkeys.RegisterHotKey(
+                Handle, HotkeyId, binding.Modifiers | VoiceHotkeys.MOD_NOREPEAT, binding.Vk);
+
+            if (_hotkeyRegistered)
+            {
+                LogHotkey($"注册成功 {binding.Text}");
+            }
+            else
+            {
+                // 最常见的失败就是被输入法/录屏/远程工具占了。
+                // 这里必须说清楚，否则用户按一下没反应，只会以为语音功能坏了。
+                int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                LogHotkey($"注册失败 {binding.Text} err={err}");
+                _tray?.ShowBalloonTip(3000,
+                    "语音快捷键不可用",
+                    $"{binding.Text} 已被其他程序占用。右键托盘图标 → 语音快捷键，换一个组合。",
+                    ToolTipIcon.Warning);
+            }
+        }
+        else
+        {
+            _hotkeyRegistered = false;
+        }
+
+        if (persist)
+            AgentConfig.Set("voice.hotkey", binding?.Text ?? "off");
+
+        UpdateHotkeyHint();
+    }
+
+    private void UnregisterVoiceHotkey()
+    {
+        if (!_hotkeyRegistered) return;
+        try { VoiceHotkeys.UnregisterHotKey(Handle, HotkeyId); } catch { }
+        _hotkeyRegistered = false;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
+        {
+            OnVoiceHotkeyPressed();
+            return;
+        }
+
+        base.WndProc(ref m);
+    }
+
+    /// <summary>按下快捷键：开始录本机麦克风，然后盯住松手。</summary>
+    private void OnVoiceHotkeyPressed()
+    {
+        // 松手没被检测到（键盘被别的钩子吃掉、系统卡顿）时，再按一次当作结束。
+        // 这条兜底不能少：没有它，一次误判就要等到 30 秒超时才恢复。
+        if (_hotkeyRecording)
+        {
+            EndHotkeyVoice("再按一次");
+            return;
+        }
+
+        // 抢麦：手机可能正按着说话。后按的赢，和手机端之间的策略保持一致。
+        _server.ClaimLocalVoice();
+
+        _voice.Start();
+
+        // 模型还在加载、或者麦克风打不开时 VoiceRecognizer 已经弹窗报过原因了，
+        // 这里只看状态，不重复报错。
+        if (!_voice.IsActive) return;
+
+        _hotkeyRecording = true;
+        StartReleaseWatch();
+        RefreshStatus();
+    }
+
+    /// <summary>
+    /// WM_HOTKEY 只有按下没有抬起，所以自己盯着主键状态。
+    ///
+    /// 用一个常驻短线程而不是 Timer：Timer 挂在 UI 线程上，而这期间 UI 线程
+    /// 可能正在忙（列表窗口、剪贴板粘贴），松手就会漏检。
+    /// </summary>
+    private void StartReleaseWatch()
+    {
+        var binding = _hotkey;
+        if (binding is null) return;
+
+        _watchRelease = true;
+
+        var thread = new Thread(() =>
+        {
+            // 按下瞬间主键必然在按下状态。给 150ms 容错，避免键盘抖动一下就被判成松手。
+            Thread.Sleep(150);
+
+            long started = Environment.TickCount64;
+
+            while (_watchRelease && _hotkeyRecording)
+            {
+                // 用户中途按了界面按钮结束，或者麦克风自己断了，线程就该退场
+                if (!_voice.IsActive)
+                {
+                    _hotkeyRecording = false;
+                    return;
+                }
+
+                if (!VoiceHotkeys.IsDown(binding.Vk))
+                {
+                    EndHotkeyVoice("松手");
+                    return;
+                }
+
+                // 和 VoiceRecognizer 的 30 秒上限对齐：攒更长的音频，解码要等好几秒，
+                // 而且 SenseVoice 对超长音频的准确率会掉。
+                if (Environment.TickCount64 - started > 30_000)
+                {
+                    EndHotkeyVoice("超时 30 秒");
+                    return;
+                }
+
+                Thread.Sleep(15);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "minict-hotkey-watch"
+        };
+
+        thread.Start();
+    }
+
+    private void EndHotkeyVoice(string reason)
+    {
+        if (!_hotkeyRecording) return;
+
+        _hotkeyRecording = false;
+        _watchRelease = false;
+
+        LogHotkey($"结束录音（{reason}）");
+        _voice.Stop();
+
+        BeginInvokeSafe(RefreshStatus);
+    }
+
+    private void FillHotkeyMenu()
+    {
+        _mnHotkey.DropDownItems.Clear();
+
+        foreach (var preset in VoiceHotkeys.Presets)
+        {
+            var captured = preset;
+            var item = new ToolStripMenuItem(preset.Text)
+            {
+                Checked = _hotkey?.Text == preset.Text,
+                CheckOnClick = false
+            };
+            item.Click += (_, _) => ApplyHotkey(captured.Text, persist: true);
+            _mnHotkey.DropDownItems.Add(item);
+        }
+
+        _mnHotkey.DropDownItems.Add(new ToolStripSeparator());
+
+        var off = new ToolStripMenuItem("不使用快捷键")
+        {
+            Checked = _hotkey is null
+        };
+        off.Click += (_, _) => ApplyHotkey("off", persist: true);
+        _mnHotkey.DropDownItems.Add(off);
+
+        if (_hotkey is not null && !_hotkeyRegistered)
+        {
+            var warn = new ToolStripMenuItem("（注册失败：已被其他程序占用）")
+            {
+                Enabled = false
+            };
+            _mnHotkey.DropDownItems.Add(warn);
+        }
+    }
+
+    private void UpdateHotkeyHint()
+    {
+        if (_hotkey is null)
+        {
+            _mnHotkey.Text = "语音快捷键（关）";
+            _lblHint.Text = "关闭窗口会最小化到托盘，服务继续运行";
+            return;
+        }
+
+        _mnHotkey.Text = $"语音快捷键（{_hotkey.Text}）";
+
+        string prefix = _hotkeyRegistered
+            ? $"按住 {_hotkey.Text} 用本机麦克风说话，松手自动上屏"
+            : $"{_hotkey.Text} 被占用，语音快捷键不可用";
+
+        _lblHint.Text = prefix + "\n关闭窗口会最小化到托盘，服务继续运行";
+    }
+
+    private static void LogHotkey(string message)
+    {
+        try
+        {
+            File.AppendAllText(
+                Path.Combine(AppContext.BaseDirectory, "minict-voice.log"),
+                $"{DateTime.Now:HH:mm:ss} [热键] {message}{Environment.NewLine}");
+        }
+        catch { }
     }
 
     /// <summary>录音设备选择菜单。虚拟声卡必须能手动排除，否则永远是"没听清"。</summary>
@@ -321,7 +587,8 @@ public sealed class MainForm : Form
         }
         else if (_voice.IsActive)
         {
-            _lblMic.Text = $"音源：{_voice.SourceName}   ·   正在听…";
+            _lblMic.Text = $"音源：{_voice.SourceName}   ·   正在听…" +
+                           (_hotkeyRecording ? "（快捷键）" : "");
             _lblMic.ForeColor = Color.FromArgb(37, 99, 235);
         }
         else if (_voice.ForceLocalMic)
@@ -372,6 +639,13 @@ public sealed class MainForm : Form
     {
         _realExit = true;
         _uiTimer.Stop();
+
+        // 不注销的话，进程退出后这个组合键仍被系统记着（句柄释放会回收，
+        // 但显式点掉更稳），重新启动时就会出现"注册被占用"的假象。
+        _watchRelease = false;
+        _hotkeyRecording = false;
+        UnregisterVoiceHotkey();
+
         _tray.Visible = false;
         _server.Dispose();
         _beacon.Dispose();
@@ -413,6 +687,9 @@ public sealed class MainForm : Form
     {
         if (disposing)
         {
+            UnregisterVoiceHotkey();
+            _watchRelease = false;
+            _hotkeyRecording = false;
             _tray?.Dispose();
             _uiTimer?.Dispose();
         }

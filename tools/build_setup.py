@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLISH = ROOT / "out" / "publish"
 SETUP_BIN = ROOT / "pc" / "MinictSetup" / "bin" / "Release" / "MinictSetup.exe"
 OUT_DIR = ROOT / "out"
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 MAGIC = b"MCTS"
 
 IGNORE_NAMES = {".DS_Store", "Thumbs.db"}

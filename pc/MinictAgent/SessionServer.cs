@@ -479,6 +479,20 @@ internal sealed class SessionServer : IDisposable
             Voice.Start();
     }
 
+    /// <summary>
+    /// 被控端本地（快捷键 / 界面上那个按钮）要说话，先把手机那一路踢开。
+    ///
+    /// 必须清掉 _voiceOwner：手机那边松手时会发 VOICE_STOP，而 StopVoice 只认
+    /// _voiceOwner——不清的话，手机松手会把本机刚开口的这句直接截断，
+    /// 表现是"按了快捷键，说了半句，只有前两个字上屏"。
+    /// _voiceSession 一起清掉，免得识别结果还往手机发一份。
+    /// </summary>
+    internal void ClaimLocalVoice()
+    {
+        Interlocked.Exchange(ref _voiceOwner, null);
+        Interlocked.Exchange(ref _voiceSession, null);
+    }
+
     /// <summary>主控端推上来的 PCM，只有当前持有麦克风的那台能喂进来。</summary>
     internal void FeedVoice(Session session, byte[] pcm)
     {

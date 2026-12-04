@@ -41,6 +41,7 @@ minict/
 │   ├── DxgiCapture.cs        DXGI Desktop Duplication 抓屏（主路径）
 │   ├── DesktopCapture.cs     GDI BitBlt / StretchBlt 抓屏（兜底路径）
 │   ├── VoiceRecognizer.cs    音频接入 + 离线识别（手机 PCM / 本机麦）
+│   ├── VoiceHotkey.cs        本机语音全局热键（按住说话 → 松手上屏）
 │   ├── VoiceOverlayForm.cs   桌面音波浮窗
 │   ├── InputInjector.cs      SendInput / 剪贴板粘贴
 │   ├── WindowList.cs         枚举桌面窗口 + 抢前台切过去
@@ -288,6 +289,23 @@ python tools/window_list_test.py 2 # 切到第 2 个窗口，切完会回头复�
 **注意**：文字是粘到电脑当前的焦点窗口，所以说话前先在电脑上点一下目标输入框。
 
 想改用电脑自己的麦克风：托盘右键勾「用本机麦克风识别」。默认走手机，因为手机就在嘴边。
+
+### 本机语音快捷键
+
+不连手机也能说话上屏：被控端注册一个全局热键，**按住**就用这台电脑的麦克风录音，松手解码完直接粘进焦点窗口。
+
+| | |
+|---|---|
+| 默认键 | `Ctrl+Shift+Space` |
+| 可换 | 托盘右键 →「语音快捷键」→ `F9` / `Ctrl+Shift+F9` / 不使用 |
+| 兜底 | 松手漏检时再按一次即结束；连续录满 30 秒自动收麦 |
+| 音源 | 「语音输入设备」里选中的那个麦；虚拟声卡会被标出来（采不到人声） |
+
+走的是同一条识别/上屏路径（`Voice.Start()` → `Stop()` → `PasteText`），**不经过任何协议、不改手机端**。开始录音前会主动 `ClaimLocalVoice()` 把手机那一路踢开，否则手机松手时发的 `VOICE_STOP` 只认 `_voiceOwner`，会把本机这句从中间截断。
+
+为什么不用 Alt 组合、不用 `Ctrl+Space`：`RegisterHotKey` 挡住的是主键，Alt 的 keydown 照样送进前台窗口，按住说一两秒话就把菜单栏激活了；`Ctrl+Space` 是输入法切换，抢了它用户会疯。
+
+快捷键被输入法 / 录屏 / 远程工具占用时，注册会失败，托盘弹提示，界面上那一行也直接写「被占用」。全局热键对**以管理员身份运行的前台程序**无效——Windows 的限制，不是程序的问题。
 
 ---
 

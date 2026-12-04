@@ -21,7 +21,7 @@ namespace MinictSetup
         public const string AppExeName = "MinictAgent.exe";
         public const string UninstallExeName = "uninstall.exe";
         private const string AppTitle = "Minict 被控端";
-        private const string Version = "1.0.0";
+        private const string Version = "1.0.6";
 
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Minict";
