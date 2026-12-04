@@ -149,7 +149,7 @@ internal sealed class VoiceRecognizer : IDisposable
         Stop();
     }
 
-    private static void Log(string message)
+    internal static void Log(string message)
     {
         try
         {

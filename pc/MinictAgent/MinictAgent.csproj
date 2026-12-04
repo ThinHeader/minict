@@ -10,8 +10,8 @@
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>MinictAgent</AssemblyName>
     <RootNamespace>MinictAgent</RootNamespace>
-    <Version>1.0.8</Version>
-    <FileVersion>1.0.8.0</FileVersion>
+    <Version>1.0.9</Version>
+    <FileVersion>1.0.9.0</FileVersion>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <!--

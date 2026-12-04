@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>PasteProbe</AssemblyName>
+    <RootNamespace>MinictAgent</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 直接编生产代码，不复制一份。复制会漂移：改了真代码忘了改副本，
+         自检照样全绿，等于没测。 -->
+    <Compile Include="..\..\pc\MinictAgent\InputInjector.cs" Link="InputInjector.cs" />
+  </ItemGroup>
+
+</Project>
