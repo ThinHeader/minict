@@ -70,6 +70,16 @@ internal sealed class VoiceRecognizer : IDisposable
 
     // 一次说话期间的统计，用来区分"没数据""静音""说了但没识别出来"
     private int _peak;
+
+    /// <summary>
+    /// 判定"根本没收到人声"的峰值上限。
+    ///
+    /// 实测这台机器：安静房间底噪 35–60，对着内置麦说话时另一台机器同样只有几十，
+    /// 外放 70% 音量才 96，正常近场说话 500–8000。
+    /// 原来的阈值是 20，底噪永远高于它，于是每次都报"没有听清，再试一次"——
+    /// 用户以为是识别不准，其实麦克风里根本没拾到人声。取 120 卡在底噪和人声之间。
+    /// </summary>
+    private const int NoiseFloor = 120;
     private long _samples;
 
     /// <summary>当前音源。麦克风设备或输出声卡回环，开录前由 StartCore 重新解析一次。</summary>
@@ -272,7 +282,24 @@ internal sealed class VoiceRecognizer : IDisposable
             // 回环尤其要注意：输出设备的索引会随插拔变化，按名字重新解析才不会录到别处。
             string? saved = AgentConfig.Get("mic");
             if (!string.IsNullOrWhiteSpace(saved))
+            {
                 _source = VoiceSource.Resolve(saved);
+            }
+            else
+            {
+                // 用户没手选过，就跟系统默认走——而且每次都重新读。
+                //
+                // 不能只在启动时读一次：UU远程 / ToDesk 在会话建立时把自己设成默认录音设备，
+                // 断开时再还原。程序开机自启、人晚些才连上远程，启动时读到的就是板载麦克风，
+                // 之后一直用它，于是"remote 连上了但依然没声音"。
+                var fresh = VoiceSource.DefaultMicrophone();
+                if (fresh.Index != _source.Index ||
+                    !string.Equals(fresh.Name, _source.Name, StringComparison.Ordinal))
+                {
+                    Log($"系统默认录音设备变了：{_source.Name} → {fresh.Name}");
+                    _source = fresh;
+                }
+            }
 
             if (_source.IsLoopback)
             {
@@ -640,20 +667,25 @@ internal sealed class VoiceRecognizer : IDisposable
                         ? $"输出声卡「{_source.Name}」没有收到音频，确认它就是远程软件在用的那台设备"
                         : $"麦克风没有数据（{_source.Name}）";
             }
-            else if (peak <= 20)
+            else if (peak <= NoiseFloor)
             {
-                // 虚拟设备和回环的"没有声音"是两回事：前者要远程软件在推，后者要远程软件在放。
+                // 虚拟设备、回环、真麦克风的"没有声音"是三种不同的病：
+                // 前者要远程软件在推，中者要远程软件在放，后者要人真的站在麦克风前。
                 // 笼统说一句"听不到人声"，用户只会去换设备，换哪个都不对。
                 if (remote)
                     message = $"手机麦克风没有声音（峰值 {peak}），说话时靠近手机一点";
                 else if (_source.IsLoopback)
                     message = $"输出声卡「{_source.Name}」没有声音：确认远程软件正把对端语音放到这台设备上。" +
                               "若它是用虚拟麦克风送声的，改选上面那组里的虚拟麦克风";
+                else if (MicSelector.IsRemoteMic(_source.Name))
+                    message = $"「{_source.Name}」没有声音（峰值 {peak}）：远程软件现在没有在推远端的声音。" +
+                              "确认远端已经连上并且开了语音";
                 else if (_source.Virtual)
                     message = $"「{_source.Name}」没有声音：这是虚拟声卡，需要远程软件（UU远程 / ToDesk）" +
                               "正把对端语音推进来。没连远程时它本来就是纯静音";
                 else
-                    message = $"麦克风没有声音（{_source.Name}），检查是否被静音";
+                    message = $"麦克风几乎没收到声音（峰值 {peak}），检查是否被静音、被遮挡，或离得太远。" +
+                              "若你不在电脑前、是靠远程软件说话，改选上面那组里带「远端人声」标记的设备";
             }
             else if (seconds < 0.35)
             {

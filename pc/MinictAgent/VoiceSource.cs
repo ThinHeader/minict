@@ -78,7 +78,7 @@ internal sealed record VoiceSource(VoiceSourceKind Kind, int Index, string Name,
         return DefaultMicrophone();
     }
 
-    private static VoiceSource DefaultMicrophone()
+    internal static VoiceSource DefaultMicrophone()
     {
         int idx = MicSelector.PickBest(out string name);
         return new VoiceSource(VoiceSourceKind.Microphone, idx, name, MicSelector.IsVirtual(name));

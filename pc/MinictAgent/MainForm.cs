@@ -561,7 +561,11 @@ public sealed class MainForm : Form
 
         foreach (var s in mics)
         {
-            var item = new ToolStripMenuItem(s.Virtual ? s.Name + "   · 虚拟" : s.Name)
+            string tag = MicSelector.IsRemoteMic(s.Name)
+                ? "   · 远端人声"
+                : s.Virtual ? "   · 虚拟" : "";
+
+            var item = new ToolStripMenuItem(s.Name + tag)
             {
                 Checked = !_voice.IsLoopbackSource && s.Name == _voice.MicName,
                 CheckOnClick = false

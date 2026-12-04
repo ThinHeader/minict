@@ -1,4 +1,4 @@
-﻿using NAudio.Wave;
+using NAudio.Wave;
 
 // 麦克风诊断工具。
 // 无参数            → 逐个录音设备试采 1.2 秒，报告回调数、峰值、RMS
@@ -15,6 +15,36 @@ Console.OutputEncoding = System.Text.Encoding.UTF8;
 if (args.Length > 0 && args[0] == "out")
 {
     ListOutputs();
+    return;
+}
+
+if (args.Length >= 4 && args[0] == "setvol")
+{
+    SetVol(args[1], args[2], float.Parse(args[3]));
+    return;
+}
+
+if (args.Length >= 2 && args[0] == "stereo")
+{
+    StereoProbe(int.Parse(args[1]), args.Length >= 3 ? int.Parse(args[2]) : 48000, args.Length >= 4 ? int.Parse(args[3]) : 3);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "default")
+{
+    Defaults();
+    return;
+}
+
+if (args.Length > 0 && args[0] == "vol")
+{
+    ListVolumes();
+    return;
+}
+
+if (args.Length > 0 && args[0] == "meter")
+{
+    Meter(args.Length >= 2 ? int.Parse(args[1]) : 8);
     return;
 }
 
@@ -295,6 +325,198 @@ static void ScanInputs()
         catch (Exception ex)
         {
             Console.WriteLine($"打开失败: {ex.GetType().Name} {ex.Message}");
+        }
+    }
+}
+
+/// <summary>
+/// 读每个端点的音量与静音状态。"麦克风采不到人声"最常见的原因就写在这两个数里：
+/// 录音音量被拉到 0、或者设备被静音。逐设备扫描看不出来——打开是成功的，流也照常有。
+/// </summary>
+static void ListVolumes()
+{
+    using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+
+    foreach (var flow in new[] { NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.DataFlow.Render })
+    {
+        Console.WriteLine($"===== {flow} =====");
+        try
+        {
+            var coll = en.EnumerateAudioEndPoints(flow, NAudio.CoreAudioApi.DeviceState.Active);
+            foreach (var d in coll)
+            {
+                try
+                {
+                    var v = d.AudioEndpointVolume;
+                    string mute = v.Mute ? "【静音】" : "";
+                    Console.WriteLine($"  {d.FriendlyName}");
+                    Console.WriteLine($"     音量 {v.MasterVolumeLevelScalar * 100,5:F1}%   {v.MasterVolumeLevel,6:F2} dB  {mute}");
+                    var chans = v.Channels;
+                    for (int i = 0; i < chans.Count; i++)
+                        Console.WriteLine($"     ch{i}  {chans[i].VolumeLevelScalar * 100,5:F1}%");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  {d.FriendlyName}  读音量失败: {ex.Message}");
+                }
+                finally { try { d.Dispose(); } catch { } }
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("  枚举失败: " + ex.Message); }
+    }
+}
+
+/// <summary>
+/// 实时电平表。每秒打印一次峰值，让用户对着麦克风说话，直接看数字跳不跳。
+/// 这是判断"人声有没有真的进麦克风"的唯一可靠办法——波形浮窗画的是真实电平，
+/// 但几十分贝的底噪也画得出形状，看起来"有波形"其实什么都没收到。
+/// </summary>
+static void Meter(int seconds)
+{
+    using var mic = new WaveInEvent
+    {
+        DeviceNumber = -1,
+        WaveFormat = new WaveFormat(16000, 16, 1),
+        BufferMilliseconds = 100
+    };
+
+    int peak = 0;
+    mic.DataAvailable += (_, e) =>
+    {
+        for (int i = 0; i + 1 < e.BytesRecorded; i += 2)
+        {
+            int a = Math.Abs((int)BitConverter.ToInt16(e.Buffer, i));
+            if (a > peak) Interlocked.Exchange(ref peak, a);
+        }
+    };
+
+    Console.WriteLine($"默认设备，连续 {seconds} 秒，每秒一个峰值。现在开始说话：");
+    mic.StartRecording();
+
+    for (int s = 1; s <= seconds; s++)
+    {
+        Thread.Sleep(1000);
+        int p = Interlocked.Exchange(ref peak, 0);
+        int bar = Math.Min(60, p / 100);
+        Console.WriteLine($"  {s,2}s  峰值 {p,6}  {new string('#', bar)}");
+    }
+
+    mic.StopRecording();
+    Thread.Sleep(150);
+}
+
+/// <summary>setvol render|cap 名字片段 百分比 —— 临时改端点音量，测完记得改回来。</summary>
+static void SetVol(string flowName, string match, float percent)
+{
+    var flow = flowName.StartsWith("r", StringComparison.OrdinalIgnoreCase)
+        ? NAudio.CoreAudioApi.DataFlow.Render
+        : NAudio.CoreAudioApi.DataFlow.Capture;
+
+    using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+    var coll = en.EnumerateAudioEndPoints(flow, NAudio.CoreAudioApi.DeviceState.Active);
+    foreach (var d in coll)
+    {
+        try
+        {
+            if (d.FriendlyName.Contains(match, StringComparison.OrdinalIgnoreCase))
+            {
+                d.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(percent / 100f, 0f, 1f);
+                Console.WriteLine($"{d.FriendlyName} → {percent:F0}%");
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("改失败: " + ex.Message); }
+        finally { try { d.Dispose(); } catch { } }
+    }
+}
+
+/// <summary>
+/// 用原生立体声打开麦克风阵列，分别统计左右声道与"相加混单"的峰值。
+///
+/// 为什么必须分开看：麦克风阵列的两路经常是差分结构（前后向抵消做指向性）。
+/// WinMM 在按 16k 单声道打开时会把两路直接相加，相位相反就是互相抵消 ——
+/// 表现为"设备能开、回调正常、有波形、但人声只剩底噪"，
+/// 而且从代码上完全看不出错，因为每一步都成功。
+/// </summary>
+static void StereoProbe(int devIndex, int rate, int seconds)
+{
+    var fmt = new WaveFormat(rate, 16, 2);
+    using var mic = new WaveInEvent { DeviceNumber = devIndex, WaveFormat = fmt, BufferMilliseconds = 100 };
+
+    int pL = 0, pR = 0, pSum = 0, pDiff = 0;
+    long n = 0, sumSqL = 0, sumSqR = 0;
+
+    mic.DataAvailable += (_, e) =>
+    {
+        int c = 0;
+        for (int i = 0; i + 3 < e.BytesRecorded; i += 4)
+        {
+            short l = BitConverter.ToInt16(e.Buffer, i);
+            short r = BitConverter.ToInt16(e.Buffer, i + 2);
+            int al = Math.Abs((int)l), ar = Math.Abs((int)r);
+            if (al > pL) pL = al;
+            if (ar > pR) pR = ar;
+            int mix = (l + r) / 2;
+            int sub = (l - r) / 2;
+            if (Math.Abs(mix) > pSum) pSum = Math.Abs(mix);
+            if (Math.Abs(sub) > pDiff) pDiff = Math.Abs(sub);
+            sumSqL += (long)l * l;
+            sumSqR += (long)r * r;
+            c++;
+        }
+        n += c;
+    };
+
+    mic.StartRecording();
+    Thread.Sleep(seconds * 1000);
+    mic.StopRecording();
+    Thread.Sleep(200);
+
+    double rmsL = n > 0 ? Math.Sqrt((double)sumSqL / n) : 0;
+    double rmsR = n > 0 ? Math.Sqrt((double)sumSqR / n) : 0;
+    // 相关系数：接近 -1 就是相位相反，相加必抵消
+    double corr = (rmsL > 0 && rmsR > 0) ? (pSum - pDiff) / (double)Math.Max(pSum, pDiff) : 0;
+
+    Console.WriteLine($"设备 [{devIndex}] @ {rate}Hz 立体声，{seconds}s");
+    Console.WriteLine($"  左声道 峰值={pL,-6} RMS={rmsL,-7:F0}");
+    Console.WriteLine($"  右声道 峰值={pR,-6} RMS={rmsR,-7:F0}");
+    Console.WriteLine($"  相加混单 峰值={pSum,-6}");
+    Console.WriteLine($"  相减    峰值={pDiff,-6}");
+    Console.WriteLine($"  → 相加/相减 = {(pDiff > 0 ? (double)pSum / pDiff : 0):F2}  {(pDiff > pSum * 2 ? "【高度疑似相位相反：相加会抵消】" : "")}");
+}
+
+/// <summary>
+/// 打印 Windows 两套默认设备的差别。
+///
+/// 关键点：CoreAudio 的"默认设备"分两个角色——Multimedia（多媒体）和 Communications（通信）。
+/// 播放音乐、看视频用前者；语音通话、会议、语音输入用后者。
+/// 远程软件装上后会把自己注册的虚拟麦克风设成 Communications 默认，
+/// 所以通话类应用（微信、钉钉、WorkBuddy 的语音）能直接收到远端人声，
+/// 而只读 Multimedia 的程序拿到的还是板载麦克风。
+/// </summary>
+static void Defaults()
+{
+    using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+
+    foreach (var flow in new[] { NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.DataFlow.Render })
+    {
+        Console.WriteLine($"===== {flow} =====");
+        foreach (var role in new[] { NAudio.CoreAudioApi.Role.Multimedia, NAudio.CoreAudioApi.Role.Communications })
+        {
+            try
+            {
+                using var d = en.GetDefaultAudioEndpoint(flow, role);
+                Console.WriteLine($"  {role,-16} {d.FriendlyName}");
+            }
+            catch (Exception ex) { Console.WriteLine($"  {role,-16} 读取失败: {ex.Message}"); }
+        }
+
+        // WAVE_MAPPER 走的是 WinMM，和 CoreAudio 是两套接口，默认设备不一定同步
+        if (flow == NAudio.CoreAudioApi.DataFlow.Capture)
+        {
+            int n = WaveInEvent.DeviceCount;
+            string mapper = "(未知)";
+            try { mapper = WaveInEvent.GetCapabilities(0).ProductName; } catch { }
+            Console.WriteLine($"  WAVE_MAPPER(-1)  {mapper}");
         }
     }
 }
