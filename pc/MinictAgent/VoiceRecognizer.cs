@@ -569,6 +569,22 @@ internal sealed class VoiceRecognizer : IDisposable
     }
 
     /// <summary>
+    /// 峰值低到"多半是驱动的音频增强把它压掉了"的程度。
+    ///
+    /// 只对**真麦克风**这么判：虚拟麦（UU远程 / ToDesk）本来就只有几百到两千，
+    /// 那是干净的满电平数字信号，不是被压；回环抓到的是系统混音，手机音频走网络，
+    /// 两者都不过这台机器的麦克风 DSP。
+    ///
+    /// 3000 这个门限来自实测：Realtek 开「音频增强」时最高 1083，关掉后最低 10314，
+    /// 中间留着 10 倍余量，正常说话不会误报。
+    /// </summary>
+    private bool IsWeakLevel(int peak, bool remote)
+    {
+        if (remote || _source.IsLoopback || _source.Virtual) return false;
+        return peak < 3000;
+    }
+
+    /// <summary>
     /// 剪掉首尾的纯静音，两头各留 150ms 余量。
     ///
     /// 用「整段峰值的一个比例」当门限，而不是固定值：手机麦克风增益差别很大，
@@ -690,6 +706,14 @@ internal sealed class VoiceRecognizer : IDisposable
             else if (seconds < 0.35)
             {
                 message = "说话时间太短";
+            }
+            else if (IsWeakLevel(peak, remote))
+            {
+                // 2026-12-04 实测的真实病根：Realtek 驱动的「音频增强」开着时，
+                // 同一支麦克风、同一句话，峰值只有 300–1083，关掉后能到 10314–32768。
+                // 它把人声当噪声压掉约 30 dB，识别自然只剩碎片。
+                // 用户看到的只是"没听清"，然后反复重说——所以这里必须点破。
+                message = $"电平偏低（峰值 {peak}）：去关掉麦克风的「音频增强」";
             }
             else
             {
